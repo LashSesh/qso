@@ -5,6 +5,7 @@ from typing import (
     Any,
     Callable,
     Literal,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -28,6 +29,7 @@ RealArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
 Angle = Union[float, "Parameter"]
 Edge = Union[Tuple[int, int], Tuple[int, int, float]]
+Interaction = Union[int, Tuple[int, int], list[int]]
 
 def bitstring(index: int, n_qubits: int) -> str: ...
 def simd_level() -> str: ...
@@ -546,7 +548,11 @@ def estimate_phase(
 @final
 class ContinuousWalk:
     def __new__(
-        cls, graph: Graph, generator: str = "laplacian", gamma: float = 1.0
+        cls,
+        graph: Graph,
+        generator: str = "laplacian",
+        gamma: float = 1.0,
+        site_energies: Optional[ArrayLike] = None,
     ) -> ContinuousWalk: ...
     def probabilities(self, start: int, t: float) -> RealArray: ...
     def evolve(self, psi0: ArrayLike, t: float) -> ComplexArray: ...
@@ -559,6 +565,8 @@ class ContinuousWalk:
     def propagator(self, t: float) -> ComplexArray: ...
     @property
     def spectrum(self) -> Optional[RealArray]: ...
+    @property
+    def site_energies(self) -> Optional[RealArray]: ...
     @property
     def num_nodes(self) -> int: ...
     @property
@@ -599,6 +607,51 @@ class SpatialSearch:
     @property
     def marked(self) -> list[int]: ...
 
+@type_check_only
+class SolveReport(TypedDict):
+    name: str
+    iterations: int
+    backward_error: float
+    condition: float
+
+@type_check_only
+class TransportResult(TypedDict):
+    efficiency: float
+    arrival_time: Optional[float]
+    trapped: RealArray
+    lost: float
+    dark: float
+    added_dephasing: float
+    dimension: int
+    slowest_decay: Optional[float]
+    condition: float
+    error: float
+    solves: list[SolveReport]
+
+@type_check_only
+class DephasingOptimum(TransportResult):
+    rate: float
+    interior: bool
+    evaluations: int
+
+@type_check_only
+class TransportScan(TypedDict):
+    rates: RealArray
+    efficiency: RealArray
+    arrival_time: RealArray
+    trapped: RealArray
+    lost: RealArray
+    dark: RealArray
+    condition: RealArray
+    error: RealArray
+
+@type_check_only
+class TransportTrace(TypedDict):
+    times: RealArray
+    populations: RealArray
+    trapped: RealArray
+    lost: RealArray
+
 @final
 class DephasingWalk:
     def __new__(
@@ -607,11 +660,66 @@ class DephasingWalk:
         generator: str = "laplacian",
         gamma: float = 1.0,
         rate: float = 0.0,
+        site_energies: Optional[ArrayLike] = None,
+        node_dephasing: Optional[ArrayLike] = None,
+        traps: Union[Mapping[int, float], Sequence[Tuple[int, float]], None] = None,
+        losses: Union[float, ArrayLike, None] = None,
     ) -> DephasingWalk: ...
     def populations(self, start: int, t: float) -> RealArray: ...
     def evolve(self, rho0: ArrayLike, t: float) -> ComplexArray: ...
+    def transport(
+        self,
+        start: int,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> TransportResult: ...
+    def transport_from(
+        self,
+        rho0: ArrayLike,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> TransportResult: ...
+    def dephasing_scan(
+        self,
+        start: int,
+        rates: ArrayLike,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> TransportScan: ...
+    def optimal_dephasing(
+        self,
+        start: int,
+        low: float = 1e-3,
+        high: float = 1e3,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> DephasingOptimum: ...
+    def dark_states(
+        self,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> RealArray: ...
+    def transport_trace(self, start: int, times: ArrayLike) -> TransportTrace: ...
     @property
     def num_nodes(self) -> int: ...
+    @property
+    def site_energies(self) -> RealArray: ...
+    @property
+    def node_dephasing(self) -> RealArray: ...
+    @property
+    def losses(self) -> RealArray: ...
+    @property
+    def traps(self) -> list[Tuple[int, float]]: ...
 
 @type_check_only
 class DrivenEvolution(TypedDict):
@@ -667,7 +775,41 @@ class SymmetricOpenWalk:
         gamma: float = 1.0,
         dephasing: Sequence[Tuple[float, Sequence[int]]] = ...,
         symmetries: Sequence[Sequence[int]] = ...,
+        site_energies: Optional[ArrayLike] = None,
+        node_dephasing: Optional[ArrayLike] = None,
+        traps: Union[Mapping[int, float], Sequence[Tuple[int, float]], None] = None,
+        losses: Union[float, ArrayLike, None] = None,
     ) -> SymmetricOpenWalk: ...
+    def transport(
+        self,
+        start: int,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> TransportResult: ...
+    def dephasing_scan(
+        self,
+        start: int,
+        rates: ArrayLike,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> TransportScan: ...
+    def optimal_dephasing(
+        self,
+        start: int,
+        low: float = 1e-3,
+        high: float = 1e3,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> DephasingOptimum: ...
+    def transport_trace(self, start: int, times: ArrayLike) -> TransportTrace: ...
+    @property
+    def traps(self) -> list[Tuple[int, float]]: ...
     @property
     def num_orbitals(self) -> int: ...
     @property
@@ -728,7 +870,38 @@ class HypercubeOpenWalk:
         gamma: float = 1.0,
         site_rate: float = 0.0,
         coordinate_rate: float = 0.0,
+        site_energies: Optional[ArrayLike] = None,
+        node_dephasing: Optional[ArrayLike] = None,
+        traps: Union[Mapping[int, float], Sequence[Tuple[int, float]], None] = None,
+        losses: Union[float, ArrayLike, None] = None,
     ) -> HypercubeOpenWalk: ...
+    def transport(
+        self,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> TransportResult: ...
+    def dephasing_scan(
+        self,
+        rates: ArrayLike,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> TransportScan: ...
+    def optimal_dephasing(
+        self,
+        low: float = 1e-3,
+        high: float = 1e3,
+        *,
+        dark_tolerance: float = 1e-10,
+        tolerance: float = 1e-13,
+        max_iterations: int = 1000,
+    ) -> DephasingOptimum: ...
+    def transport_trace(self, times: ArrayLike) -> TransportTrace: ...
+    @property
+    def traps(self) -> list[Tuple[int, float]]: ...
     @property
     def dimension(self) -> int: ...
     @property
@@ -827,6 +1000,120 @@ class SymmetricInteractingWalk:
     def num_configurations(self) -> int: ...
     @property
     def num_nodes(self) -> int: ...
+    @property
+    def particles(self) -> int: ...
+    @property
+    def statistics(self) -> str: ...
+    @property
+    def generator(self) -> str: ...
+    @property
+    def gamma(self) -> float: ...
+    @property
+    def on_site(self) -> float: ...
+    @property
+    def neighbour(self) -> float: ...
+
+@final
+class CoordinateInteractingWalk:
+    @staticmethod
+    def hamming(
+        d: int,
+        q: int,
+        start: Sequence[int],
+        statistics: str = "bosons",
+        generator: str = "adjacency",
+        gamma: float = 1.0,
+        on_site: float = 0.0,
+        neighbour: float = 0.0,
+    ) -> CoordinateInteractingWalk: ...
+    @staticmethod
+    def johnson(
+        n: int,
+        k: int,
+        start: Sequence[int],
+        statistics: str = "bosons",
+        generator: str = "adjacency",
+        gamma: float = 1.0,
+        on_site: float = 0.0,
+        neighbour: float = 0.0,
+    ) -> CoordinateInteractingWalk: ...
+    @staticmethod
+    def kneser(
+        n: int,
+        k: int,
+        start: Sequence[int],
+        statistics: str = "bosons",
+        generator: str = "adjacency",
+        gamma: float = 1.0,
+        on_site: float = 0.0,
+        neighbour: float = 0.0,
+    ) -> CoordinateInteractingWalk: ...
+    def state_of(self, sites: Sequence[int]) -> ComplexArray: ...
+    def evolve(self, x0: ArrayLike, t: float) -> ComplexArray: ...
+    def orbit_probabilities(self, x: ArrayLike) -> RealArray: ...
+    def probability_of(self, x: ArrayLike, sites: Sequence[int]) -> float: ...
+    def node_densities(self, x: ArrayLike) -> list[tuple[int, float, float]]: ...
+    def representative(self, o: int) -> list[int]: ...
+    def orbit_size(self, o: int) -> float: ...
+    def word(self, node: int) -> list[int]: ...
+    def node(self, word: Sequence[int]) -> int: ...
+    @property
+    def spectrum(self) -> Optional[RealArray]: ...
+    @property
+    def num_orbits(self) -> int: ...
+    @property
+    def num_nodes(self) -> int: ...
+    @property
+    def log_num_configurations(self) -> float: ...
+    @property
+    def log_group_order(self) -> float: ...
+    @property
+    def start(self) -> list[int]: ...
+    @property
+    def particles(self) -> int: ...
+    @property
+    def statistics(self) -> str: ...
+    @property
+    def generator(self) -> str: ...
+    @property
+    def gamma(self) -> float: ...
+    @property
+    def on_site(self) -> float: ...
+    @property
+    def neighbour(self) -> float: ...
+
+@final
+class GroupInteractingWalk:
+    def __new__(
+        cls,
+        graph: Graph,
+        start: Sequence[int],
+        whole_group: bool = False,
+        statistics: str = "bosons",
+        generator: str = "adjacency",
+        gamma: float = 1.0,
+        on_site: float = 0.0,
+        neighbour: float = 0.0,
+    ) -> GroupInteractingWalk: ...
+    def state_of(self, sites: Sequence[int]) -> ComplexArray: ...
+    def evolve(self, x0: ArrayLike, t: float) -> ComplexArray: ...
+    def orbit_probabilities(self, x: ArrayLike) -> RealArray: ...
+    def probability_of(self, x: ArrayLike, sites: Sequence[int]) -> float: ...
+    def densities(self, x: ArrayLike) -> RealArray: ...
+    def representative(self, o: int) -> list[int]: ...
+    def orbit_size(self, o: int) -> float: ...
+    @property
+    def spectrum(self) -> Optional[RealArray]: ...
+    @property
+    def num_orbits(self) -> int: ...
+    @property
+    def num_nodes(self) -> int: ...
+    @property
+    def log_num_configurations(self) -> float: ...
+    @property
+    def log_group_order(self) -> float: ...
+    @property
+    def start(self) -> list[int]: ...
     @property
     def particles(self) -> int: ...
     @property
@@ -1602,6 +1889,49 @@ def pea_layered(
 ) -> ZneResult: ...
 
 # ---------------------------------------------------------------------------
+# Pauli propagation
+
+@type_check_only
+class PropagationResult(TypedDict):
+    value: float
+    truncation_bound: float
+    terms: int
+    peak_terms: int
+    dropped_terms: int
+    operator: Optional[list[Tuple[float, str]]]
+
+def propagate(
+    layers: Union[
+        Circuit,
+        Program,
+        str,
+        Tuple[Channel, Sequence[int]],
+        Tuple[SparsePauliLindblad, Sequence[int], float],
+        Tuple[Union[str, Sequence[Tuple[float, str]]], float],
+        list[
+            Union[
+                Circuit,
+                Program,
+                str,
+                Tuple[Channel, Sequence[int]],
+                Tuple[SparsePauliLindblad, Sequence[int], float],
+                Tuple[Union[str, Sequence[Tuple[float, str]]], float],
+            ]
+        ],
+    ],
+    observable: Union[str, PauliSum, Sequence[Tuple[float, str]]],
+    *,
+    n_qubits: Optional[int] = None,
+    device: Optional[Union[DeviceModel, str]] = None,
+    theta: Optional[ArrayLike] = None,
+    state: Optional[Union[str, ArrayLike]] = None,
+    min_coefficient: float = 0.0,
+    max_weight: Optional[int] = None,
+    max_terms: int = 16777216,
+    return_operator: bool = False,
+) -> PropagationResult: ...
+
+# ---------------------------------------------------------------------------
 # Classifier
 
 @type_check_only
@@ -1764,10 +2094,20 @@ class TrotterBounds(TypedDict):
     nested: float
     stages: float
     taylor: float
+    commutators: float
+    average: float
 
 def trotter_error_bounds(
     hamiltonian: PauliSum, t: float, steps: int = 1, order: int = 2
 ) -> TrotterBounds: ...
+@type_check_only
+class TrotterSteps(TypedDict):
+    worst: int
+    average: int
+
+def trotter_steps(
+    hamiltonian: PauliSum, t: float, epsilon: float, order: int = 2
+) -> TrotterSteps: ...
 def qdrift_circuit(
     hamiltonian: PauliSum, n_qubits: int, t: float, samples: int, seed: int = 0
 ) -> Circuit: ...
@@ -1893,6 +2233,27 @@ class AoIntegrals:
     @property
     def angular_momenta(self) -> list[int]: ...
 
+@type_check_only
+class Mp2Result(TypedDict):
+    correlation: float
+    energy: float
+    same_spin: float
+    opposite_spin: float
+
+@type_check_only
+class CcsdResult(TypedDict):
+    correlation: float
+    energy: float
+    iterations: int
+    t1_diagnostic: float
+    spin_orbitals: bool
+
+@type_check_only
+class CcsdTResult(TypedDict):
+    ccsd: CcsdResult
+    triples: float
+    energy: float
+
 @final
 class HartreeFock:
     @property
@@ -1917,6 +2278,23 @@ class HartreeFock:
     def molecular_integrals(
         self, frozen: int = 0, active: Optional[int] = None
     ) -> MolecularIntegrals: ...
+    def mp2(self, frozen: int = 0) -> Mp2Result: ...
+    def ccsd(
+        self,
+        frozen: int = 0,
+        max_iterations: int = 200,
+        energy_tolerance: float = 1e-10,
+        amplitude_tolerance: float = 1e-8,
+        diis_space: int = 8,
+    ) -> CcsdResult: ...
+    def ccsd_t(
+        self,
+        frozen: int = 0,
+        max_iterations: int = 200,
+        energy_tolerance: float = 1e-10,
+        amplitude_tolerance: float = 1e-8,
+        diis_space: int = 8,
+    ) -> CcsdTResult: ...
 
 def hartree_fock(
     molecule: Molecule,
@@ -2207,6 +2585,7 @@ class DetectorCircuit:
     def n_detectors(self) -> int: ...
     @property
     def n_observables(self) -> int: ...
+    def detector_layers(self) -> list[int]: ...
     def __len__(self) -> int: ...
     def h(self, qubit: int) -> DetectorCircuit: ...
     def s(self, qubit: int) -> DetectorCircuit: ...
@@ -2224,6 +2603,10 @@ class DetectorCircuit:
     def z_error(self, p: float, qubits: Sequence[int]) -> DetectorCircuit: ...
     def depolarize1(self, p: float, qubits: Sequence[int]) -> DetectorCircuit: ...
     def depolarize2(self, p: float, qubits: Sequence[int]) -> DetectorCircuit: ...
+    def heralded_erase(self, p: float, qubits: Sequence[int]) -> list[int]: ...
+    def heralded_pauli_channel_1(
+        self, p_i: float, p_x: float, p_y: float, p_z: float, qubits: Sequence[int]
+    ) -> list[int]: ...
     def detector(self, records: Sequence[int]) -> int: ...
     def observable(self, index: int, records: Sequence[int]) -> DetectorCircuit: ...
     def without_noise(self) -> DetectorCircuit: ...
@@ -2233,7 +2616,34 @@ class DetectorCircuit:
     def sample(self, shots: int, seed: int = 0) -> tuple[BoolArray, BoolArray]: ...
     def detector_error_model(self, decompose: bool = False) -> DetectorErrorModel: ...
     def correlated_error_model(self) -> CorrelatedErrorModel: ...
+    def heralded_error_model(self, decompose: bool = True) -> HeraldedErrorModel: ...
     def copy(self) -> DetectorCircuit: ...
+
+@final
+class RepeatedCircuit:
+    @staticmethod
+    def from_stim(text: str) -> RepeatedCircuit: ...
+    @staticmethod
+    def from_circuit(circuit: DetectorCircuit) -> RepeatedCircuit: ...
+    def to_stim(self) -> str: ...
+    def flatten(self) -> DetectorCircuit: ...
+    @property
+    def n_qubits(self) -> int: ...
+    @property
+    def n_measurements(self) -> int: ...
+    @property
+    def n_detectors(self) -> int: ...
+    @property
+    def n_observables(self) -> int: ...
+    @property
+    def n_operations(self) -> int: ...
+    @property
+    def n_stored_operations(self) -> int: ...
+    def detector_layers(self) -> list[int]: ...
+    def sample(self, shots: int, seed: int = 0) -> tuple[BoolArray, BoolArray]: ...
+    def detector_error_model(self, decompose: bool = False) -> DetectorErrorModel: ...
+    def correlated_error_model(self) -> CorrelatedErrorModel: ...
+    def heralded_error_model(self, decompose: bool = True) -> HeraldedErrorModel: ...
 
 @final
 class CircuitNoise:
@@ -2262,6 +2672,16 @@ class CircuitNoise:
     def before_round(self) -> float: ...
 
 @final
+class ErasureNoise:
+    def __new__(
+        cls, noise: Union[CircuitNoise, float], erasure_share: float
+    ) -> ErasureNoise: ...
+    @property
+    def noise(self) -> CircuitNoise: ...
+    @property
+    def erasure_share(self) -> float: ...
+
+@final
 class DetectorErrorModel:
     def __new__(
         cls,
@@ -2276,6 +2696,29 @@ class DetectorErrorModel:
     @property
     def errors(self) -> list[tuple[float, list[int], int]]: ...
     def __len__(self) -> int: ...
+
+@final
+class HeraldedErrorModel:
+    def __new__(
+        cls,
+        base: DetectorErrorModel,
+        herald_detectors: Sequence[int],
+        herald_probabilities: Sequence[float],
+        outcomes: Sequence[Sequence[tuple[float, Sequence[int], int]]],
+    ) -> HeraldedErrorModel: ...
+    @property
+    def decomposed(self) -> bool: ...
+    @property
+    def n_detectors(self) -> int: ...
+    @property
+    def n_observables(self) -> int: ...
+    @property
+    def base(self) -> DetectorErrorModel: ...
+    @property
+    def herald_detectors(self) -> list[int]: ...
+    def herald_probability(self, h: int) -> float: ...
+    def outcomes(self, h: int) -> list[tuple[float, list[int], int]]: ...
+    def conditioned(self, heralds: Sequence[int]) -> DetectorErrorModel: ...
 
 @final
 class UnionFindDecoder:
@@ -2396,6 +2839,78 @@ class BpOsdDecoder:
     def decode_batch(self, detectors: ArrayLike) -> NDArray[np.uint64]: ...
 
 @final
+class ConditionedDecoder:
+    def __new__(
+        cls,
+        model: HeraldedErrorModel,
+        decoder: Literal["union_find", "matching", "bposd"] = "union_find",
+        max_iterations: int = 50,
+        bp_method: Literal["min_sum", "product_sum"] = "min_sum",
+        scaling: float = 0.625,
+        osd: Literal["osd0", "cs", "exhaustive"] = "cs",
+        osd_order: int = 7,
+    ) -> ConditionedDecoder: ...
+    @staticmethod
+    def for_circuit(
+        circuit: DetectorCircuit | RepeatedCircuit,
+        decoder: Literal["union_find", "matching", "bposd"] = "union_find",
+        max_iterations: int = 50,
+        bp_method: Literal["min_sum", "product_sum"] = "min_sum",
+        scaling: float = 0.625,
+        osd: Literal["osd0", "cs", "exhaustive"] = "cs",
+        osd_order: int = 7,
+    ) -> ConditionedDecoder: ...
+    @property
+    def n_detectors(self) -> int: ...
+    @property
+    def herald_detectors(self) -> list[int]: ...
+    def slots(self) -> list[tuple[float, list[int], int]]: ...
+    def decode(
+        self, fired: Sequence[int], heralds: Optional[Sequence[int]] = None
+    ) -> int: ...
+    def decode_with_weight(
+        self, fired: Sequence[int], heralds: Optional[Sequence[int]] = None
+    ) -> tuple[int, float]: ...
+    def decode_detailed(
+        self, fired: Sequence[int], heralds: Optional[Sequence[int]] = None
+    ) -> BpOsdOutcome: ...
+    def decode_batch(self, detectors: ArrayLike) -> NDArray[np.uint64]: ...
+
+@final
+class WindowDecoder:
+    def __new__(
+        cls,
+        model: DetectorErrorModel,
+        layers: Sequence[int],
+        window: int,
+        commit: Optional[int] = None,
+        decoder: Literal["matching", "bposd"] = "matching",
+    ) -> WindowDecoder: ...
+    @staticmethod
+    def parallel(
+        model: DetectorErrorModel,
+        layers: Sequence[int],
+        commit: int,
+        buffer: Optional[int] = None,
+        decoder: Literal["matching", "bposd"] = "matching",
+    ) -> WindowDecoder: ...
+    @property
+    def n_detectors(self) -> int: ...
+    @property
+    def n_layers(self) -> int: ...
+    @property
+    def n_windows(self) -> int: ...
+    @property
+    def n_decoders(self) -> int: ...
+    @property
+    def committed(self) -> int: ...
+    def decode(self, fired: Sequence[int]) -> int: ...
+    def decode_batch(self, detectors: ArrayLike) -> NDArray[np.uint64]: ...
+    def push_layer(self, fired: Sequence[int]) -> int: ...
+    def finish(self) -> int: ...
+    def reset(self) -> None: ...
+
+@final
 class CssCode:
     def __new__(
         cls,
@@ -2436,29 +2951,77 @@ class LogicalErrorRate:
     def standard_error(self) -> float: ...
 
 def repetition_code_memory(
-    distance: int, rounds: int, noise: Union[CircuitNoise, float, None] = None
+    distance: int, rounds: int, noise: Union[CircuitNoise, ErasureNoise, float, None] = None
 ) -> DetectorCircuit: ...
 def surface_code_memory(
     distance: int,
     rounds: int,
-    noise: Union[CircuitNoise, float, None] = None,
+    noise: Union[CircuitNoise, ErasureNoise, float, None] = None,
     basis: Literal["z", "x", "Z", "X"] = "z",
 ) -> DetectorCircuit: ...
 def css_code_memory(
     code: CssCode,
     rounds: int,
-    noise: Union[CircuitNoise, float, None] = None,
+    noise: Union[CircuitNoise, ErasureNoise, float, None] = None,
     basis: Literal["z", "x", "Z", "X"] = "z",
     schedule: Union[str, Sequence[int], None] = None,
 ) -> DetectorCircuit: ...
+def repetition_code_memory_repeated(
+    distance: int, rounds: int, noise: Union[CircuitNoise, ErasureNoise, float, None] = None
+) -> RepeatedCircuit: ...
+def surface_code_memory_repeated(
+    distance: int,
+    rounds: int,
+    noise: Union[CircuitNoise, ErasureNoise, float, None] = None,
+    basis: Literal["z", "x", "Z", "X"] = "z",
+) -> RepeatedCircuit: ...
+def css_code_memory_repeated(
+    code: CssCode,
+    rounds: int,
+    noise: Union[CircuitNoise, ErasureNoise, float, None] = None,
+    basis: Literal["z", "x", "Z", "X"] = "z",
+    schedule: Union[str, Sequence[int], None] = None,
+) -> RepeatedCircuit: ...
 def logical_error_rate(
-    circuit: DetectorCircuit,
+    circuit: Union[DetectorCircuit, RepeatedCircuit],
     shots: int,
     seed: int = 0,
     decoder: Literal[
-        "union_find", "matching", "correlated_matching", "bposd"
+        "union_find",
+        "matching",
+        "correlated_matching",
+        "bposd",
+        "window_matching",
+        "window_bposd",
+        "parallel_window_matching",
+        "parallel_window_bposd",
     ] = "union_find",
+    window: Optional[int] = None,
+    commit: Optional[int] = None,
+    buffer: Optional[int] = None,
 ) -> LogicalErrorRate: ...
+
+
+def splitting_failure_rate(
+    circuit_at: Callable[[float], DetectorCircuit],
+    start: float,
+    target: float,
+    decoder: Literal["union_find", "matching", "correlated_matching", "bposd"] = "matching",
+    start_shots: int = 100000,
+    chains: int = 16,
+    steps: int = 20000,
+    burn_in: int = 5000,
+    seed: int = 0,
+) -> dict[str, Any]: ...
+def enumerated_failure_rate(
+    circuit: DetectorCircuit, max_weight: int, decoder: Literal["union_find", "matching", "correlated_matching", "bposd"] = "matching"
+) -> dict[str, Any]: ...
+def leading_failures(
+    circuit: DetectorCircuit,
+    decoder: Literal["union_find", "matching", "correlated_matching", "bposd"] = "matching",
+    max_work: int = 1073741824,
+    max_configurations: int = 16777216,
+) -> dict[str, Any]: ...
 
 @final
 class MatrixProductState:
@@ -2546,6 +3109,14 @@ class SpinSystem:
         t2: Optional[float] = None,
     ) -> int: ...
     def couple(self, i: int, j: int, coupling: float) -> None: ...
+    def add_electron(
+        self,
+        g: float = ...,
+        t1: Optional[float] = None,
+        t2: Optional[float] = None,
+    ) -> int: ...
+    def hyperfine(self, electron: int, nucleus: int, a: float) -> None: ...
+    def exchange_coupling(self, e1: int, e2: int, j: float) -> None: ...
     def set_relaxation(
         self, i: int, t1: Optional[float] = None, t2: Optional[float] = None
     ) -> None: ...
@@ -2562,6 +3133,15 @@ class SpinSystem:
     def with_correlation_time(self, tau_c: Optional[float]) -> SpinSystem: ...
     @property
     def correlation_time(self) -> Optional[float]: ...
+    def with_diffusion(self, tensor: Optional[ArrayLike]) -> SpinSystem: ...
+    @property
+    def diffusion(self) -> Optional[RealArray]: ...
+    def set_internal_motion(
+        self, interactions: list[Interaction], motion: Optional[ModelFree]
+    ) -> None: ...
+    def internal_motion(self, interaction: Interaction) -> Optional[ModelFree]: ...
+    def spectral_density(self, k: Interaction, l: Interaction, omega: float) -> float: ...
+    def correlation_function(self, k: Interaction, l: Interaction, tau: float) -> float: ...
     def set_symmetries(self, permutations: Sequence[Sequence[int]]) -> None: ...
     @property
     def symmetries(self) -> list[list[int]]: ...
@@ -2618,6 +3198,7 @@ class SpinSystem:
     ) -> dict[str, Any]: ...
     def control_cost(self, control: Control, peak: float) -> dict[str, Any]: ...
     def control_events(self, control: Control, u: ArrayLike) -> list[SpinEvent]: ...
+    def field_relaxation_error(self, control: Control) -> tuple[float, int]: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(text: str) -> SpinSystem: ...
@@ -2771,6 +3352,74 @@ class NvCenter:
 NV_ZERO_FIELD_SPLITTING: float
 NV_GYROMAGNETIC_RATIO: float
 MAX_NV_DIMENSION: int
+FIELD_TOLERANCE: float
+MAX_FIELD_ERROR: float
+FREE_ELECTRON_G: float
+
+@type_check_only
+class PairYields(TypedDict):
+    field: float
+    singlet: float
+    triplet: float
+    escape: float
+    cidnp: RealArray
+    nuclei: list[int]
+    backward_error: float
+    iterations: int
+
+@type_check_only
+class FieldEffect(TypedDict):
+    field: RealArray
+    singlet: RealArray
+    triplet: RealArray
+    escape: RealArray
+    cidnp: RealArray
+    nuclei: list[int]
+    backward_error: RealArray
+    iterations: IntArray
+
+@final
+class RadicalPair:
+    def __new__(
+        cls,
+        system: SpinSystem,
+        singlet: float = 0.0,
+        triplet: float = 0.0,
+        escape: float = 0.0,
+        recombination: str = "haberkorn",
+    ) -> RadicalPair: ...
+    @property
+    def system(self) -> SpinSystem: ...
+    @property
+    def electrons(self) -> Tuple[int, int]: ...
+    @property
+    def nuclei(self) -> list[int]: ...
+    @property
+    def rates(self) -> Tuple[float, float, float]: ...
+    @property
+    def recombination(self) -> str: ...
+    def with_field(self, field: float) -> RadicalPair: ...
+    def projector(self, which: str) -> ComplexArray: ...
+    def birth_state(self, birth: str = "singlet") -> ComplexArray: ...
+    def solve(
+        self, birth: Optional[str] = None, rho0: Optional[ArrayLike] = None
+    ) -> PairSolution: ...
+    def field_effect(self, fields: ArrayLike, birth: str = "singlet") -> FieldEffect: ...
+    def evolve(self, rho: ArrayLike, time: float) -> ComplexArray: ...
+
+@final
+class PairSolution:
+    @property
+    def yields(self) -> PairYields: ...
+    def integral(self) -> ComplexArray: ...
+    def product(self, which: str) -> ComplexArray: ...
+    def product_on(
+        self,
+        which: str,
+        system: SpinSystem,
+        spins: Sequence[Tuple[int, int]] = ...,
+        parahydrogen: Optional[Tuple[int, int, float]] = None,
+    ) -> ComplexArray: ...
 
 @type_check_only
 class CwLine(TypedDict):
@@ -2839,6 +3488,46 @@ class OpticalNv:
         self, pump: float, duration: float, steps: int = 1000, transition: int = -1
     ) -> PulsedReadout: ...
     def polarisation(self, pump: float, duration: float = ...) -> float: ...
+
+@final
+class NuclearOpticalNv:
+    def __new__(
+        cls,
+        field: Sequence[float] = ...,
+        nitrogen: str = "15N",
+        carbon: Optional[
+            Tuple[Sequence[Sequence[float]], Sequence[Sequence[float]]]
+        ] = None,
+        rates: Optional[Union[str, Sequence[float]]] = None,
+        nuclear_relaxation: float = 0.0,
+        dephasing: float = 2e5,
+        spin_lattice: float = 1e3,
+        collection: float = 0.01,
+        nitrogen_ground: Optional[Sequence[Sequence[float]]] = None,
+        nitrogen_excited: Optional[Sequence[Sequence[float]]] = None,
+    ) -> NuclearOpticalNv: ...
+    @property
+    def field(self) -> list[float]: ...
+    @property
+    def dimension(self) -> int: ...
+    def ground_hamiltonian(self) -> ComplexArray: ...
+    def excited_hamiltonian(self) -> ComplexArray: ...
+    def ground_levels(self) -> Tuple[RealArray, ComplexArray]: ...
+    def excited_levels(self) -> Tuple[RealArray, ComplexArray]: ...
+    def steady_state(
+        self, pump: float, frequency: Optional[float] = None, rabi: Optional[float] = None
+    ) -> dict[str, Any]: ...
+    def nuclear_polarisation_in(self, rho: ArrayLike, nucleus: int, level: int) -> float: ...
+    def field_scan(
+        self, fields: Sequence[Sequence[float]], pump: float
+    ) -> Tuple[RealArray, list[list[float]]]: ...
+    def cw_odmr(self, frequencies: ArrayLike, rabi: float, pump: float) -> RealArray: ...
+    def field_sensitivity(
+        self, pump: float, direction: Sequence[float] = ..., step: float = 1e-6
+    ) -> Tuple[float, float, float]: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(text: str) -> NuclearOpticalNv: ...
 
 @final
 class TwoLevelOdmr:
@@ -3087,11 +3776,56 @@ def inept_cycle(
 def spin_echo(isotope_name: str, tau: float) -> list[SpinEvent]: ...
 def inversion_recovery(isotope_name: str, t: float) -> list[SpinEvent]: ...
 def axial_csa(anisotropy: float, axis: Sequence[float]) -> RealArray: ...
+def axial_diffusion(parallel: float, perpendicular: float, axis: Sequence[float]) -> RealArray: ...
+
+@final
+class ModelFree:
+    @staticmethod
+    def lipari_szabo(s2: float, tau_e: float) -> ModelFree: ...
+    @staticmethod
+    def extended(s2_fast: float, tau_fast: float, s2_slow: float, tau_slow: float) -> ModelFree: ...
+    @property
+    def order_parameter(self) -> float: ...
+    @property
+    def parameters(self) -> Tuple[float, float, float, float]: ...
+    def correlation(self, tau: float) -> float: ...
 def m2s(isotope_name: str, j: float, delta_nu: float) -> list[SpinEvent]: ...
 def s2m(isotope_name: str, j: float, delta_nu: float) -> list[SpinEvent]: ...
 def spin_lock(
     isotope_name: str, nu1: float, duration: float, phase: float = 0.0
 ) -> SpinEvent: ...
+
+@final
+class Reactions:
+    def __new__(cls) -> Reactions: ...
+    def add_site(self, system: SpinSystem, amount: float) -> int: ...
+    def add_species(self, name: str, amount: float) -> int: ...
+    def add_reaction(
+        self,
+        reactants: Sequence[Union[int, str]],
+        products: Sequence[Union[int, str]],
+        rate: float,
+        carried: Sequence[Tuple[int, int]] = ...,
+        parahydrogen: Optional[Tuple[int, int]] = None,
+        fraction: Optional[float] = None,
+        routes: Optional[Sequence[Tuple[int, int, Sequence[Tuple[int, int]]]]] = None,
+    ) -> None: ...
+    def routes(self, reaction: int) -> list[Tuple[int, int, list[Tuple[int, int]]]]: ...
+    def add_source(self, site: int, rate: float, state: ArrayLike) -> int: ...
+    def sources(self) -> list[Tuple[int, float, ComplexArray]]: ...
+    def amounts(self, t: float) -> RealArray: ...
+    def advanced(self, t: float) -> Reactions: ...
+    @property
+    def species(self) -> list[str]: ...
+    @property
+    def sites(self) -> list[Tuple[SpinSystem, float]]: ...
+    def thermal_state(self) -> list[ComplexArray]: ...
+    def evolve(
+        self, states: Sequence[ArrayLike], events: Sequence[SpinEvent]
+    ) -> list[ComplexArray]: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(text: str) -> Reactions: ...
 
 @final
 class Exchange:
@@ -3126,6 +3860,7 @@ class Exchange:
     def profile_transfer(
         self, profile: Profile, fields: ArrayLike
     ) -> Tuple[float, RealArray]: ...
+    def profile_relaxation_error(self, profile: Profile) -> Tuple[float, int]: ...
     def optimize_profile(
         self, profile: Profile, start: ArrayLike, max_iterations: int = 500
     ) -> dict[str, Any]: ...

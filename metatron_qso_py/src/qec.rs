@@ -4,18 +4,21 @@
 
 use metatron_qso::qec::{
     self, BpMethod, BpOsdDecoder, BpOsdOptions, BpOsdOutcome, CircuitDistance, CircuitNoise,
-    CorrelatedError, CorrelatedErrorModel, CorrelatedMatchingDecoder, CssCode, CssSchedule,
-    Decoder, DecoderChoice, DetectorCircuit, DetectorErrorModel, DistanceMethod, DistanceOptions,
-    ErrorMechanism, ExactDistanceOptions, MatchingDecoder, MatchingGraph, MemoryBasis, Noise,
-    OsdMethod, SparseMatchingDecoder, UnionFindDecoder,
+    ConditionedDecoder, CorrelatedError, CorrelatedErrorModel, CorrelatedMatchingDecoder, CssCode,
+    CssSchedule, Decoder, DecoderChoice, DetectorCircuit, DetectorErrorModel, DistanceMethod,
+    DistanceOptions, ErasureNoise, ErrorMechanism, ExactDistanceOptions, HeraldedErrorModel,
+    HeraldedMethod, MatchingDecoder, MatchingGraph, MemoryBasis, Noise, OsdMethod,
+    ParallelWindowOptions, RepeatedCircuit, SparseMatchingDecoder, StreamState, UnionFindDecoder,
+    WindowDecoder, WindowMethod, WindowOptions,
 };
 use numpy::ndarray::Array2;
 use numpy::{AllowTypeChange, IntoPyArray, PyArray1, PyArray2, PyArrayLike2};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::circuit::{PyCircuit, theta_or_empty};
-use crate::{Raise, RealArg, invalid};
+use crate::{Raise, RealArg, invalid, pydict};
 
 /// Most entries (shots × (detectors + observables)) one call returns as
 /// arrays.
@@ -35,11 +38,12 @@ pub struct PyDetectorCircuit {
 
 type Slf<'py> = PyRefMut<'py, PyDetectorCircuit>;
 
-/// Noise argument of the memory experiments: a `CircuitNoise` or a
-/// probability for every kind of noise.
+/// Noise argument of the memory experiments: a `CircuitNoise`, a
+/// probability for every kind of noise, or an `ErasureNoise`.
 enum NoiseArg {
     Model(CircuitNoise),
     Uniform(f64),
+    Erasure(ErasureNoise),
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for NoiseArg {
@@ -49,15 +53,28 @@ impl<'a, 'py> FromPyObject<'a, 'py> for NoiseArg {
         if let Ok(n) = obj.cast::<PyCircuitNoise>() {
             return Ok(NoiseArg::Model(n.get().inner));
         }
+        if let Ok(n) = obj.cast::<PyErasureNoise>() {
+            return Ok(NoiseArg::Erasure(n.get().inner));
+        }
         Ok(NoiseArg::Uniform(obj.extract::<f64>()?))
     }
 }
 
-impl NoiseArg {
-    fn model(self) -> CircuitNoise {
-        match self {
-            NoiseArg::Model(m) => m,
-            NoiseArg::Uniform(p) => CircuitNoise::uniform(p),
+/// The noise of a memory experiment: circuit noise, or erasure-biased
+/// noise (built by the `*_erasure` generators).
+enum MemoryNoise {
+    Plain(CircuitNoise),
+    Erasure(ErasureNoise),
+}
+
+impl MemoryNoise {
+    /// No noise when `noise` is None.
+    fn of(noise: Option<NoiseArg>) -> Self {
+        match noise {
+            None => MemoryNoise::Plain(CircuitNoise::default()),
+            Some(NoiseArg::Model(m)) => MemoryNoise::Plain(m),
+            Some(NoiseArg::Uniform(p)) => MemoryNoise::Plain(CircuitNoise::uniform(p)),
+            Some(NoiseArg::Erasure(e)) => MemoryNoise::Erasure(e),
         }
     }
 }
@@ -99,8 +116,16 @@ impl PyDetectorCircuit {
         self.inner.n_observables()
     }
 
+    /// The layer (round) of every detector: detectors declared one after
+    /// another form one layer, as each round of a memory experiment
+    /// declares its detectors after its measurements.
+    fn detector_layers(&self) -> Vec<usize> {
+        self.inner.detector_layers()
+    }
+
+    /// Operations, heralded ones included.
     fn __len__(&self) -> usize {
-        self.inner.operations().len()
+        self.inner.n_steps()
     }
 
     fn h(mut slf: Slf<'_>, qubit: usize) -> PyResult<Slf<'_>> {
@@ -186,6 +211,32 @@ impl PyDetectorCircuit {
         Self::add_noise(slf, Noise::Depolarize2(p), qubits)
     }
 
+    /// Stim's `HERALDED_ERASE(p)`: for each qubit in order, with
+    /// probability `p` the qubit is replaced by a maximally mixed one (I, X,
+    /// Y or Z with p/4 each) and its herald, a new measurement record, reads
+    /// 1; otherwise the herald reads 0. Returns the herald's record of each
+    /// qubit (a qubit listed twice is erased twice).
+    fn heralded_erase(&mut self, p: f64, qubits: Vec<usize>) -> PyResult<Vec<usize>> {
+        self.inner.heralded_erase(p, &qubits).raise()
+    }
+
+    /// Stim's `HERALDED_PAULI_CHANNEL_1(p_i, p_x, p_y, p_z)`: for each
+    /// qubit, disjointly, the herald reads 1 with I, X, Y or Z with these
+    /// probabilities, and 0 with no error otherwise (the sum at most 1).
+    /// Returns the herald's record of each qubit.
+    fn heralded_pauli_channel_1(
+        &mut self,
+        p_i: f64,
+        p_x: f64,
+        p_y: f64,
+        p_z: f64,
+        qubits: Vec<usize>,
+    ) -> PyResult<Vec<usize>> {
+        self.inner
+            .heralded_pauli_channel_1([p_i, p_x, p_y, p_z], &qubits)
+            .raise()
+    }
+
     /// Declare a detector on these measurement records; returns its index.
     fn detector(&mut self, records: Vec<usize>) -> PyResult<usize> {
         self.inner.detector(&records).raise()
@@ -211,7 +262,9 @@ impl PyDetectorCircuit {
 
     /// A circuit in Stim's text format: Clifford gates, measurements and
     /// resets in the X, Y and Z bases, X/Y/Z errors, one- and two-qubit
-    /// depolarizing noise, detectors, observables and REPEAT blocks.
+    /// depolarising noise, heralded erasures and heralded Pauli channels
+    /// (`HERALDED_ERASE`, `HERALDED_PAULI_CHANNEL_1`), detectors,
+    /// observables and REPEAT blocks.
     #[staticmethod]
     fn from_stim(text: &str) -> PyResult<Self> {
         Ok(Self {
@@ -237,17 +290,7 @@ impl PyDetectorCircuit {
             ));
         }
         let c = &self.inner;
-        let (det, obs) = py
-            .detach(|| {
-                let s = qec::sample_detectors(c, shots, seed)?;
-                let det = Array2::from_shape_fn((shots, nd), |(k, d)| s.fired(d, k));
-                let obs = Array2::from_shape_fn((shots, no), |(k, i)| {
-                    (s.observable_flips(k) >> i) & 1 == 1
-                });
-                Ok::<_, metatron_qso::QsoError>((det, obs))
-            })
-            .raise()?;
-        Ok((det.into_pyarray(py), obs.into_pyarray(py)))
+        sample_arrays(py, shots, nd, no, || qec::sample_detectors(c, shots, seed))
     }
 
     /// The independent error mechanisms of the circuit. With `decompose`,
@@ -276,6 +319,29 @@ impl PyDetectorCircuit {
         })
     }
 
+    /// The model a `ConditionedDecoder` conditions on the heralds that
+    /// fired: its herald detectors (detectors whose only record is a herald
+    /// nothing else reads), for each the probability that it fires and its
+    /// channel's parts given that it fired, and the errors of every other
+    /// channel (the base, by Stim's approximate rule; decomposed with
+    /// `decompose`, the parts never). The decomposed model (the default) is
+    /// for union-find and matching; BP+OSD takes `decompose=False`, which
+    /// is also the only model of circuits whose errors flip three
+    /// detectors after splitting, such as colour codes.
+    #[pyo3(signature = (decompose = true))]
+    fn heralded_error_model(
+        &self,
+        py: Python<'_>,
+        decompose: bool,
+    ) -> PyResult<PyHeraldedErrorModel> {
+        let c = &self.inner;
+        Ok(PyHeraldedErrorModel {
+            inner: py
+                .detach(|| qec::heralded_error_model(c, decompose))
+                .raise()?,
+        })
+    }
+
     fn copy(&self) -> Self {
         self.clone()
     }
@@ -284,7 +350,176 @@ impl PyDetectorCircuit {
         format!(
             "DetectorCircuit(n_qubits={}, operations={}, detectors={}, observables={})",
             self.inner.n_qubits(),
-            self.inner.operations().len(),
+            self.inner.n_steps(),
+            self.inner.n_detectors(),
+            self.inner.n_observables()
+        )
+    }
+}
+
+/// Detection events and observable flips as boolean arrays of shape
+/// (shots, nd) and (shots, no).
+type SampleArrays<'py> = (Bound<'py, PyArray2<bool>>, Bound<'py, PyArray2<bool>>);
+
+fn sample_arrays<'py>(
+    py: Python<'py>,
+    shots: usize,
+    nd: usize,
+    no: usize,
+    sample: impl FnOnce() -> metatron_qso::Result<qec::DetectorSamples> + Send,
+) -> PyResult<SampleArrays<'py>> {
+    let (det, obs) = py
+        .detach(|| {
+            let s = sample()?;
+            let det = Array2::from_shape_fn((shots, nd), |(k, d)| s.fired(d, k));
+            let obs =
+                Array2::from_shape_fn((shots, no), |(k, i)| (s.observable_flips(k) >> i) & 1 == 1);
+            Ok::<_, metatron_qso::QsoError>((det, obs))
+        })
+        .raise()?;
+    Ok((det.into_pyarray(py), obs.into_pyarray(py)))
+}
+
+/// A detector circuit that keeps its repeated blocks (Stim's `REPEAT`),
+/// from `from_stim`, `from_circuit` or the `*_memory_repeated`
+/// experiments: each block is stored once, with its measurement records
+/// counted back. It samples as it runs, keeping only the records a
+/// detector can still reach, and its detector error model is folded: one
+/// pass backwards that, once an iteration's start is its end shifted by
+/// one iteration, adds the earlier iterations' errors shifted.
+#[pyclass(name = "RepeatedCircuit", module = "metatron_qso", frozen)]
+#[derive(Clone)]
+pub struct PyRepeatedCircuit {
+    pub inner: RepeatedCircuit,
+}
+
+#[pymethods]
+impl PyRepeatedCircuit {
+    /// A circuit in Stim's text format with its REPEAT blocks kept (the
+    /// instructions `DetectorCircuit.from_stim` reads).
+    #[staticmethod]
+    fn from_stim(text: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: RepeatedCircuit::from_stim(text).raise()?,
+        })
+    }
+
+    /// A flat circuit as a repeated one without blocks.
+    #[staticmethod]
+    fn from_circuit(circuit: &PyDetectorCircuit) -> PyResult<Self> {
+        Ok(Self {
+            inner: RepeatedCircuit::from_circuit(&circuit.inner).raise()?,
+        })
+    }
+
+    /// The circuit in Stim's text format, its blocks as REPEAT.
+    fn to_stim(&self) -> PyResult<String> {
+        self.inner.to_stim().raise()
+    }
+
+    /// Every block expanded, if it fits a `DetectorCircuit`.
+    fn flatten(&self) -> PyResult<PyDetectorCircuit> {
+        Ok(PyDetectorCircuit {
+            inner: self.inner.flatten().raise()?,
+        })
+    }
+
+    #[getter]
+    fn n_qubits(&self) -> usize {
+        self.inner.n_qubits()
+    }
+
+    /// Measurements, expanded.
+    #[getter]
+    fn n_measurements(&self) -> usize {
+        self.inner.n_measurements()
+    }
+
+    /// Detectors, expanded.
+    #[getter]
+    fn n_detectors(&self) -> usize {
+        self.inner.n_detectors()
+    }
+
+    #[getter]
+    fn n_observables(&self) -> usize {
+        self.inner.n_observables()
+    }
+
+    /// Operations, expanded.
+    #[getter]
+    fn n_operations(&self) -> u64 {
+        self.inner.n_operations()
+    }
+
+    /// Operations stored (each block once).
+    #[getter]
+    fn n_stored_operations(&self) -> usize {
+        self.inner.n_stored_operations()
+    }
+
+    /// The layer (round) of every detector, as for the expanded circuit.
+    fn detector_layers(&self) -> Vec<usize> {
+        self.inner.detector_layers()
+    }
+
+    /// Sample `shots` shots as `DetectorCircuit.sample` samples the
+    /// expanded circuit (the same shots for the same seed).
+    #[pyo3(signature = (shots, seed = 0))]
+    fn sample<'py>(&self, py: Python<'py>, shots: usize, seed: u64) -> PyResult<SampleArrays<'py>> {
+        let (nd, no) = (self.inner.n_detectors(), self.inner.n_observables());
+        if shots.saturating_mul(nd + no) > MAX_ARRAY_ENTRIES {
+            return Err(invalid(
+                "shots × (detectors + observables) must be at most 2³⁰",
+            ));
+        }
+        let c = &self.inner;
+        sample_arrays(py, shots, nd, no, || c.sample(shots, seed))
+    }
+
+    /// The detector error model of the expanded circuit (as
+    /// `DetectorCircuit.detector_error_model` gives it, up to the rounding
+    /// of merged probabilities), folded.
+    #[pyo3(signature = (decompose = false))]
+    fn detector_error_model(
+        &self,
+        py: Python<'_>,
+        decompose: bool,
+    ) -> PyResult<PyDetectorErrorModel> {
+        let c = &self.inner;
+        Ok(PyDetectorErrorModel {
+            inner: py.detach(|| c.detector_error_model(decompose)).raise()?,
+        })
+    }
+
+    /// The correlated model of the expanded circuit, folded.
+    fn correlated_error_model(&self, py: Python<'_>) -> PyResult<PyCorrelatedErrorModel> {
+        let c = &self.inner;
+        Ok(PyCorrelatedErrorModel {
+            inner: py.detach(|| c.correlated_error_model()).raise()?,
+        })
+    }
+
+    /// The heralded model of the expanded circuit
+    /// (`DetectorCircuit.heralded_error_model`), folded.
+    #[pyo3(signature = (decompose = true))]
+    fn heralded_error_model(
+        &self,
+        py: Python<'_>,
+        decompose: bool,
+    ) -> PyResult<PyHeraldedErrorModel> {
+        let c = &self.inner;
+        Ok(PyHeraldedErrorModel {
+            inner: py.detach(|| c.heralded_error_model(decompose)).raise()?,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RepeatedCircuit(n_qubits={}, operations={}, stored={}, detectors={}, observables={})",
+            self.inner.n_qubits(),
+            self.inner.n_operations(),
+            self.inner.n_stored_operations(),
             self.inner.n_detectors(),
             self.inner.n_observables()
         )
@@ -376,6 +611,65 @@ impl PyCircuitNoise {
     }
 }
 
+/// Erasure-biased circuit noise for the memory experiments: a share
+/// `erasure_share` (in [0, 1]) of every probability of `noise` (a
+/// `CircuitNoise`, or one probability for every kind of noise) is a
+/// heralded erasure (Stim's `HERALDED_ERASE`) of each qubit the operation
+/// touches, its herald a detector of the round; the rest acts as `noise`.
+/// A CNOT erases each of its qubits independently, so its total error is
+/// about (1 + e)·p.
+#[pyclass(name = "ErasureNoise", module = "metatron_qso", frozen, eq)]
+#[derive(Clone, PartialEq)]
+pub struct PyErasureNoise {
+    inner: ErasureNoise,
+}
+
+#[pymethods]
+impl PyErasureNoise {
+    #[new]
+    fn new(noise: NoiseArg, erasure_share: f64) -> PyResult<Self> {
+        let noise = match noise {
+            NoiseArg::Model(m) => m,
+            NoiseArg::Uniform(p) => CircuitNoise::uniform(p),
+            NoiseArg::Erasure(_) => {
+                return Err(PyTypeError::new_err(
+                    "noise must be a CircuitNoise or a probability",
+                ));
+            }
+        };
+        Ok(Self {
+            inner: ErasureNoise::new(noise, erasure_share).raise()?,
+        })
+    }
+
+    /// The noise whose probabilities are split.
+    #[getter]
+    fn noise(&self) -> PyCircuitNoise {
+        PyCircuitNoise {
+            inner: self.inner.noise,
+        }
+    }
+
+    /// The heralded share of each probability.
+    #[getter]
+    fn erasure_share(&self) -> f64 {
+        self.inner.erasure_share
+    }
+
+    fn __repr__(&self) -> String {
+        let n = &self.inner.noise;
+        format!(
+            "ErasureNoise(noise=CircuitNoise(after_gate1={}, after_gate2={}, measurement={}, after_reset={}, before_round={}), erasure_share={})",
+            n.after_gate1,
+            n.after_gate2,
+            n.measurement,
+            n.after_reset,
+            n.before_round,
+            self.inner.erasure_share
+        )
+    }
+}
+
 /// Independent error mechanisms of a circuit: `errors` lists
 /// `(probability, detectors, observables)` with `observables` a bit mask.
 /// Built by `DetectorCircuit.detector_error_model`, or directly from such
@@ -462,12 +756,8 @@ impl PyDetectorErrorModel {
     }
 
     #[getter]
-    fn errors(&self) -> Vec<(f64, Vec<usize>, u64)> {
-        self.inner
-            .errors
-            .iter()
-            .map(|e| (e.probability, e.detectors.clone(), e.observables))
-            .collect()
+    fn errors(&self) -> Vec<PyMechanism> {
+        mechanisms(&self.inner.errors)
     }
 
     fn __len__(&self) -> usize {
@@ -480,6 +770,142 @@ impl PyDetectorErrorModel {
             self.inner.n_detectors,
             self.inner.n_observables,
             self.inner.errors.len()
+        )
+    }
+}
+
+/// An error as Python lists it: (probability, detectors, observables).
+type PyMechanism = (f64, Vec<usize>, u64);
+
+fn mechanisms(errors: &[ErrorMechanism]) -> Vec<PyMechanism> {
+    errors
+        .iter()
+        .map(|e| (e.probability, e.detectors.clone(), e.observables))
+        .collect()
+}
+
+/// The model a `ConditionedDecoder` conditions on the heralds that fired
+/// (from `DetectorCircuit.heralded_error_model`, or built from its parts):
+/// `base`, the errors of every channel no herald detector owns;
+/// `herald_detectors`, ascending; for each herald `h` (an index into
+/// `herald_detectors`) the probability that it fires and its `outcomes`,
+/// the parts of its channel given that it fired, as
+/// `(probability, detectors, observables)` (½ each for an erasure).
+#[pyclass(name = "HeraldedErrorModel", module = "metatron_qso", frozen)]
+pub struct PyHeraldedErrorModel {
+    inner: HeraldedErrorModel,
+}
+
+impl PyHeraldedErrorModel {
+    fn check_herald(&self, h: usize) -> PyResult<()> {
+        let n = self.inner.herald_detectors().len();
+        if h >= n {
+            return Err(invalid(format!("herald {h} of {n}")));
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl PyHeraldedErrorModel {
+    /// Whether the base model was decomposed into graph-like parts
+    /// (`heralded_error_model(decompose=True)`); BP+OSD refuses it.
+    #[getter]
+    fn decomposed(&self) -> bool {
+        self.inner.is_decomposed()
+    }
+
+    /// Checked: herald detectors strictly ascending and below
+    /// `base.n_detectors`; one probability (in [0, 1]) and one list of
+    /// parts per herald; no base error or part flips a herald detector.
+    /// The parts of each herald are sorted and equal parts merged.
+    #[new]
+    fn new(
+        base: &PyDetectorErrorModel,
+        herald_detectors: Vec<usize>,
+        herald_probabilities: Vec<f64>,
+        outcomes: Vec<Vec<PyMechanism>>,
+    ) -> PyResult<Self> {
+        let outcomes = outcomes
+            .into_iter()
+            .map(|parts| {
+                parts
+                    .into_iter()
+                    .map(|(probability, mut detectors, observables)| {
+                        detectors.sort_unstable();
+                        ErrorMechanism {
+                            probability,
+                            detectors,
+                            observables,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            inner: HeraldedErrorModel::new(
+                base.inner.clone(),
+                herald_detectors,
+                herald_probabilities,
+                outcomes,
+            )
+            .raise()?,
+        })
+    }
+
+    /// Detectors of the circuit, herald detectors included.
+    #[getter]
+    fn n_detectors(&self) -> usize {
+        self.inner.n_detectors()
+    }
+
+    #[getter]
+    fn n_observables(&self) -> usize {
+        self.inner.n_observables()
+    }
+
+    /// The errors of every channel no herald detector owns.
+    #[getter]
+    fn base(&self) -> PyDetectorErrorModel {
+        PyDetectorErrorModel {
+            inner: self.inner.base().clone(),
+        }
+    }
+
+    /// The herald detectors, ascending.
+    #[getter]
+    fn herald_detectors(&self) -> Vec<usize> {
+        self.inner.herald_detectors().to_vec()
+    }
+
+    /// The probability that herald `h` fires.
+    fn herald_probability(&self, h: usize) -> PyResult<f64> {
+        self.check_herald(h)?;
+        Ok(self.inner.herald_probability(h))
+    }
+
+    /// The parts of herald `h`'s channel given that it fired, ascending.
+    fn outcomes(&self, h: usize) -> PyResult<Vec<PyMechanism>> {
+        self.check_herald(h)?;
+        Ok(mechanisms(self.inner.outcomes(h)))
+    }
+
+    /// The model of one shot: `base` with the parts of the fired herald
+    /// detectors `heralds` (a detector listed twice cancels) merged in as
+    /// independent errors.
+    fn conditioned(&self, heralds: Vec<usize>) -> PyResult<PyDetectorErrorModel> {
+        Ok(PyDetectorErrorModel {
+            inner: self.inner.conditioned(&heralds).raise()?,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "HeraldedErrorModel(detectors={}, observables={}, heralds={}, base_errors={})",
+            self.inner.n_detectors(),
+            self.inner.n_observables(),
+            self.inner.herald_detectors().len(),
+            self.inner.base().errors.len()
         )
     }
 }
@@ -1127,32 +1553,7 @@ impl PyBpOsdDecoder {
         osd: &str,
         osd_order: usize,
     ) -> PyResult<Self> {
-        let method = match method {
-            "min_sum" => BpMethod::MinSum,
-            "product_sum" => BpMethod::ProductSum,
-            other => {
-                return Err(invalid(format!(
-                    "unknown method {other:?}; use \"min_sum\" or \"product_sum\""
-                )));
-            }
-        };
-        let osd = match osd {
-            "osd0" => OsdMethod::Zero,
-            "cs" => OsdMethod::CombinationSweep,
-            "exhaustive" => OsdMethod::Exhaustive,
-            other => {
-                return Err(invalid(format!(
-                    "unknown osd {other:?}; use \"osd0\", \"cs\" or \"exhaustive\""
-                )));
-            }
-        };
-        let options = BpOsdOptions {
-            max_iterations,
-            method,
-            scaling,
-            osd,
-            osd_order,
-        };
+        let options = bposd_options(max_iterations, method, scaling, osd, osd_order)?;
         let dem = &model.inner;
         Ok(Self {
             inner: py.detach(|| BpOsdDecoder::new(dem, options)).raise()?,
@@ -1198,6 +1599,441 @@ impl PyBpOsdDecoder {
             o.osd,
             o.osd_order
         )
+    }
+}
+
+/// BP+OSD options from their Python names.
+fn bposd_options(
+    max_iterations: usize,
+    method: &str,
+    scaling: f64,
+    osd: &str,
+    osd_order: usize,
+) -> PyResult<BpOsdOptions> {
+    let method = match method {
+        "min_sum" => BpMethod::MinSum,
+        "product_sum" => BpMethod::ProductSum,
+        other => {
+            return Err(invalid(format!(
+                "unknown method {other:?}; use \"min_sum\" or \"product_sum\""
+            )));
+        }
+    };
+    let osd = match osd {
+        "osd0" => OsdMethod::Zero,
+        "cs" => OsdMethod::CombinationSweep,
+        "exhaustive" => OsdMethod::Exhaustive,
+        other => {
+            return Err(invalid(format!(
+                "unknown osd {other:?}; use \"osd0\", \"cs\" or \"exhaustive\""
+            )));
+        }
+    };
+    Ok(BpOsdOptions {
+        max_iterations,
+        method,
+        scaling,
+        osd,
+        osd_order,
+    })
+}
+
+/// A decoder that conditions a `HeraldedErrorModel` on the heralds that
+/// fired, shot by shot: the fired heralds' parts are merged into the
+/// model's errors as independent errors (an erased part has probability
+/// ½), the ordinary detectors are decoded with those probabilities, and
+/// the model is restored. `decoder` is `"union_find"` (erased edges joined
+/// before growing, after Delfosse and Nickerson), `"matching"` (sparse
+/// minimum-weight matching) or `"bposd"` (BP+OSD with `max_iterations`,
+/// `bp_method`, `scaling`, `osd` and `osd_order` as for `BpOsdDecoder`;
+/// the other decoders refuse values other than the defaults). Union-find
+/// and matching need every error and part to flip at most two ordinary
+/// detectors (the decomposed model, `heralded_error_model()`); give
+/// BP+OSD the model without decomposition,
+/// `heralded_error_model(decompose=False)`, which colour codes need.
+///
+/// `decode(fired, heralds)` takes the fired ordinary detectors and the
+/// fired herald detectors; with `heralds=None`, `fired` lists every fired
+/// detector and is split. An error the shot makes more likely than not
+/// (p > ½, such as a Pauli channel's X part (p_x + p_y)/t) is applied
+/// before decoding and the rest decoded with 1 − p, as PyMatching does
+/// with negative weights; a shot with no ordinary detector left to explain
+/// predicts the flips of the applied errors.
+#[pyclass(name = "ConditionedDecoder", module = "metatron_qso")]
+pub struct PyConditionedDecoder {
+    inner: ConditionedDecoder,
+}
+
+impl PyConditionedDecoder {
+    /// The fired ordinary and herald detectors: as given, or `fired`
+    /// split when `heralds` is None.
+    fn shot(&self, fired: Vec<usize>, heralds: Option<Vec<usize>>) -> (Vec<usize>, Vec<usize>) {
+        match heralds {
+            Some(h) => (fired, h),
+            None => {
+                let hd = self.inner.herald_detectors();
+                fired
+                    .into_iter()
+                    .partition(|d| hd.binary_search(d).is_err())
+            }
+        }
+    }
+}
+
+/// The heralded decoding method named by `decoder`, with the BP+OSD
+/// options (refused for the other methods unless they are the defaults).
+fn heralded_method(
+    decoder: &str,
+    max_iterations: usize,
+    bp_method: &str,
+    scaling: f64,
+    osd: &str,
+    osd_order: usize,
+) -> PyResult<HeraldedMethod> {
+    let options = bposd_options(max_iterations, bp_method, scaling, osd, osd_order)?;
+    let method = match decoder {
+        "union_find" | "matching" => {
+            if options != BpOsdOptions::default() {
+                return Err(invalid(format!(
+                    "the BP+OSD options apply to decoder=\"bposd\", not {decoder:?}"
+                )));
+            }
+            if decoder == "matching" {
+                HeraldedMethod::Matching
+            } else {
+                HeraldedMethod::UnionFind
+            }
+        }
+        "bposd" => HeraldedMethod::BpOsd(options),
+        other => {
+            return Err(invalid(format!(
+                "unknown decoder {other:?}; use \"union_find\", \"matching\" or \"bposd\""
+            )));
+        }
+    };
+    Ok(method)
+}
+
+#[pymethods]
+impl PyConditionedDecoder {
+    #[new]
+    #[pyo3(signature = (model, decoder = "union_find", max_iterations = 50, bp_method = "min_sum", scaling = 0.625, osd = "cs", osd_order = 7))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        model: &PyHeraldedErrorModel,
+        decoder: &str,
+        max_iterations: usize,
+        bp_method: &str,
+        scaling: f64,
+        osd: &str,
+        osd_order: usize,
+    ) -> PyResult<Self> {
+        let method = heralded_method(decoder, max_iterations, bp_method, scaling, osd, osd_order)?;
+        let m = &model.inner;
+        Ok(Self {
+            inner: py.detach(|| ConditionedDecoder::new(m, method)).raise()?,
+        })
+    }
+
+    /// The decoder of a `DetectorCircuit` or `RepeatedCircuit` on the
+    /// heralded model its method needs: decomposed for `"union_find"` and
+    /// `"matching"`, without decomposition for `"bposd"`.
+    #[staticmethod]
+    #[pyo3(signature = (circuit, decoder = "union_find", max_iterations = 50, bp_method = "min_sum", scaling = 0.625, osd = "cs", osd_order = 7))]
+    #[allow(clippy::too_many_arguments)]
+    fn for_circuit(
+        py: Python<'_>,
+        circuit: &Bound<'_, PyAny>,
+        decoder: &str,
+        max_iterations: usize,
+        bp_method: &str,
+        scaling: f64,
+        osd: &str,
+        osd_order: usize,
+    ) -> PyResult<Self> {
+        let method = heralded_method(decoder, max_iterations, bp_method, scaling, osd, osd_order)?;
+        if let Ok(c) = circuit.cast::<PyDetectorCircuit>() {
+            let c = c.borrow().inner.clone();
+            return Ok(Self {
+                inner: py
+                    .detach(|| ConditionedDecoder::for_circuit(&c, method))
+                    .raise()?,
+            });
+        }
+        if let Ok(c) = circuit.cast::<PyRepeatedCircuit>() {
+            let c = c.borrow().inner.clone();
+            return Ok(Self {
+                inner: py
+                    .detach(|| ConditionedDecoder::for_repeated(&c, method))
+                    .raise()?,
+            });
+        }
+        Err(invalid(
+            "circuit must be a DetectorCircuit or a RepeatedCircuit",
+        ))
+    }
+    /// Detectors of the circuit, herald detectors included.
+    #[getter]
+    fn n_detectors(&self) -> usize {
+        self.inner.n_detectors()
+    }
+
+    /// The herald detectors, ascending.
+    #[getter]
+    fn herald_detectors(&self) -> Vec<usize> {
+        self.inner.herald_detectors().to_vec()
+    }
+
+    /// The slots (edges or columns) in decoding order as
+    /// `(probability, detectors, observables)`, with their base
+    /// probabilities (0 for a slot only heralds turn on).
+    fn slots(&self) -> Vec<PyMechanism> {
+        mechanisms(self.inner.slots())
+    }
+
+    /// Predicted observable flips (a bit mask) for the fired ordinary
+    /// detectors `fired` given the fired herald detectors `heralds`, or,
+    /// with `heralds=None`, for every fired detector `fired`.
+    #[pyo3(signature = (fired, heralds = None))]
+    fn decode(
+        &mut self,
+        py: Python<'_>,
+        fired: Vec<usize>,
+        heralds: Option<Vec<usize>>,
+    ) -> PyResult<u64> {
+        let (fired, heralds) = self.shot(fired, heralds);
+        let d = &mut self.inner;
+        py.detach(|| d.decode_heralded(&fired, &heralds)).raise()
+    }
+
+    /// Matching only: the prediction and the weight of the correction,
+    /// the sum of ln((1 − p)/p) over its errors at the shot's
+    /// probabilities (errors at p = ½ count 0, applied errors above ½
+    /// negatively).
+    #[pyo3(signature = (fired, heralds = None))]
+    fn decode_with_weight(
+        &mut self,
+        py: Python<'_>,
+        fired: Vec<usize>,
+        heralds: Option<Vec<usize>>,
+    ) -> PyResult<(u64, f64)> {
+        let (fired, heralds) = self.shot(fired, heralds);
+        let d = &mut self.inner;
+        py.detach(|| d.decode_with_weight(&fired, &heralds)).raise()
+    }
+
+    /// BP+OSD only: the correction and how it was found; its `errors`
+    /// index `slots()`, the applied errors (p > ½) included unless BP+OSD
+    /// undid them.
+    #[pyo3(signature = (fired, heralds = None))]
+    fn decode_detailed(
+        &mut self,
+        py: Python<'_>,
+        fired: Vec<usize>,
+        heralds: Option<Vec<usize>>,
+    ) -> PyResult<PyBpOsdOutcome> {
+        let (fired, heralds) = self.shot(fired, heralds);
+        let d = &mut self.inner;
+        Ok(py
+            .detach(|| d.decode_detailed(&fired, &heralds))
+            .raise()?
+            .into())
+    }
+
+    /// Decode each row of a (shots, n_detectors) boolean array of every
+    /// detector, herald detectors included; returns the predicted
+    /// observable masks.
+    fn decode_batch<'py>(
+        &mut self,
+        py: Python<'py>,
+        detectors: PyArrayLike2<'py, bool, AllowTypeChange>,
+    ) -> PyResult<Bound<'py, PyArray1<u64>>> {
+        let n = self.inner.n_detectors();
+        decode_batch(py, &mut self.inner, n, detectors)
+    }
+
+    fn __repr__(&self) -> String {
+        let method = match self.inner.method() {
+            HeraldedMethod::UnionFind => "union_find",
+            HeraldedMethod::Matching => "matching",
+            HeraldedMethod::BpOsd(_) => "bposd",
+            _ => "other",
+        };
+        format!(
+            "ConditionedDecoder(detectors={}, heralds={}, slots={}, decoder={method:?})",
+            self.inner.n_detectors(),
+            self.inner.herald_detectors().len(),
+            self.inner.slots().len()
+        )
+    }
+}
+
+/// Decoding in sliding windows of layers (rounds): a window of `window`
+/// layers commits the corrections of its first `commit` (default: half,
+/// rounded up) and carries the rest of the syndrome forward.
+/// `layers[d]` is the layer of detector d (`DetectorCircuit.detector_layers`),
+/// non-decreasing. `decoder` is `"matching"` (sparse minimum-weight
+/// matching, on a decomposed model) or `"bposd"` (default options).
+/// Windows of the same shape share one decoder. `push_layer` gives the
+/// detection events layer by layer and returns the observables committed
+/// so far; `finish` returns the prediction and starts a new stream,
+/// `reset` starts one without it. A window that fails to decode voids the
+/// stream until `reset`.
+#[pyclass(name = "WindowDecoder", module = "metatron_qso")]
+pub struct PyWindowDecoder {
+    inner: WindowDecoder,
+    state: StreamState,
+}
+
+#[pymethods]
+impl PyWindowDecoder {
+    #[new]
+    #[pyo3(signature = (model, layers, window, commit = None, decoder = "matching"))]
+    fn new(
+        py: Python<'_>,
+        model: &PyDetectorErrorModel,
+        layers: Vec<usize>,
+        window: usize,
+        commit: Option<usize>,
+        decoder: &str,
+    ) -> PyResult<Self> {
+        let method = window_method(decoder)?;
+        let options = WindowOptions {
+            window,
+            commit: commit.unwrap_or(WindowOptions::new(window).commit),
+        };
+        let dem = &model.inner;
+        let inner = py
+            .detach(|| WindowDecoder::new(dem, &layers, options, method))
+            .raise()?;
+        let state = inner.new_stream();
+        Ok(Self { inner, state })
+    }
+
+    /// Parallel windows (Skoric et al.): a first pass of windows of
+    /// `buffer + commit + buffer` layers (`buffer` defaults to `commit`),
+    /// each decoded on the detection events as given with both ends as
+    /// boundaries and committing its middle `commit` layers, then the seams
+    /// between them; each pass runs on threads. A stream (`push_layer`)
+    /// decodes the same windows in order with the same prediction.
+    #[staticmethod]
+    #[pyo3(signature = (model, layers, commit, buffer = None, decoder = "matching"))]
+    fn parallel(
+        py: Python<'_>,
+        model: &PyDetectorErrorModel,
+        layers: Vec<usize>,
+        commit: usize,
+        buffer: Option<usize>,
+        decoder: &str,
+    ) -> PyResult<Self> {
+        let method = window_method(decoder)?;
+        let options = ParallelWindowOptions::new(commit, buffer.unwrap_or(commit));
+        let dem = &model.inner;
+        let inner = py
+            .detach(|| WindowDecoder::parallel(dem, &layers, options, method))
+            .raise()?;
+        let state = inner.new_stream();
+        Ok(Self { inner, state })
+    }
+
+    #[getter]
+    fn n_detectors(&self) -> usize {
+        self.inner.n_detectors()
+    }
+
+    #[getter]
+    fn n_layers(&self) -> usize {
+        self.inner.n_layers()
+    }
+
+    #[getter]
+    fn n_windows(&self) -> usize {
+        self.inner.n_windows()
+    }
+
+    /// Distinct decoders the windows share.
+    #[getter]
+    fn n_decoders(&self) -> usize {
+        self.inner.n_decoders()
+    }
+
+    /// Predicted observable flips (a bit mask) for the detectors that
+    /// fired, window by window.
+    fn decode(&mut self, py: Python<'_>, fired: Vec<usize>) -> PyResult<u64> {
+        let d = &mut self.inner;
+        py.detach(|| d.decode(&fired)).raise()
+    }
+
+    /// Decode each row of a (shots, n_detectors) boolean array; returns
+    /// the predicted observable masks.
+    fn decode_batch<'py>(
+        &mut self,
+        py: Python<'py>,
+        detectors: PyArrayLike2<'py, bool, AllowTypeChange>,
+    ) -> PyResult<Bound<'py, PyArray1<u64>>> {
+        let n = self.inner.n_detectors();
+        decode_batch(py, &mut self.inner, n, detectors)
+    }
+
+    /// The detection events of the stream's next layer; returns the
+    /// observable flips committed so far.
+    fn push_layer(&mut self, py: Python<'_>, fired: Vec<usize>) -> PyResult<u64> {
+        let (d, s) = (&mut self.inner, &mut self.state);
+        py.detach(|| d.push_layer(s, &fired)).raise()
+    }
+
+    /// The observable flips the stream committed so far.
+    #[getter]
+    fn committed(&self) -> u64 {
+        self.state.committed()
+    }
+
+    /// The prediction of the stream once every layer was given; the next
+    /// `push_layer` starts a new stream.
+    fn finish(&mut self) -> PyResult<u64> {
+        let r = self.inner.finish(&self.state).raise()?;
+        self.state = self.inner.new_stream();
+        Ok(r)
+    }
+
+    /// Drop the stream (after an error, or to start again).
+    fn reset(&mut self) {
+        self.state = self.inner.new_stream();
+    }
+
+    fn __repr__(&self) -> String {
+        if let Some(p) = self.inner.parallel_options() {
+            return format!(
+                "WindowDecoder.parallel(detectors={}, layers={}, commit={}, buffer={}, windows={}, decoders={})",
+                self.inner.n_detectors(),
+                self.inner.n_layers(),
+                p.commit,
+                p.buffer,
+                self.inner.n_windows(),
+                self.inner.n_decoders()
+            );
+        }
+        let o = self.inner.options();
+        format!(
+            "WindowDecoder(detectors={}, layers={}, window={}, commit={}, windows={}, decoders={})",
+            self.inner.n_detectors(),
+            self.inner.n_layers(),
+            o.window,
+            o.commit,
+            self.inner.n_windows(),
+            self.inner.n_decoders()
+        )
+    }
+}
+
+fn window_method(decoder: &str) -> PyResult<WindowMethod> {
+    match decoder {
+        "matching" => Ok(WindowMethod::Matching),
+        "bposd" => Ok(WindowMethod::BpOsd(BpOsdOptions::default())),
+        other => Err(invalid(format!(
+            "unknown decoder {other:?}; use \"matching\" or \"bposd\""
+        ))),
     }
 }
 
@@ -1315,7 +2151,8 @@ enum ScheduleArg {
 /// CNOT layers), `"bicycle"` (the depth-8 cycle of Bravyi et al. for a
 /// bivariate bicycle code with three monomials per polynomial), or, for a
 /// colour code, the order in which every face visits its six directions
-/// (a permutation of 0..6, as a list or as "0,1,2,3,4,5").
+/// (a permutation of 0..6, as a list or as "0,1,2,3,4,5"); `noise` as for
+/// `repetition_code_memory`.
 #[pyfunction]
 #[pyo3(signature = (code, rounds, noise = None, basis = "z", schedule = None))]
 fn css_code_memory(
@@ -1326,8 +2163,44 @@ fn css_code_memory(
     schedule: Option<ScheduleArg>,
 ) -> PyResult<PyDetectorCircuit> {
     let basis = parse_basis(basis)?;
-    let noise = noise.map(NoiseArg::model).unwrap_or_default();
-    let schedule = match schedule {
+    let schedule = parse_schedule(schedule)?;
+    let c = &code.inner;
+    Ok(PyDetectorCircuit {
+        inner: match MemoryNoise::of(noise) {
+            MemoryNoise::Plain(n) => qec::css_code_memory_with(c, rounds, &n, basis, schedule),
+            MemoryNoise::Erasure(e) => qec::css_code_memory_erasure(c, rounds, &e, basis, schedule),
+        }
+        .raise()?,
+    })
+}
+
+/// `css_code_memory` with rounds 2 to `rounds` as one repeated block, for
+/// up to 10⁷ rounds; expanded it is the same circuit.
+#[pyfunction]
+#[pyo3(signature = (code, rounds, noise = None, basis = "z", schedule = None))]
+fn css_code_memory_repeated(
+    code: &PyCssCode,
+    rounds: usize,
+    noise: Option<NoiseArg>,
+    basis: &str,
+    schedule: Option<ScheduleArg>,
+) -> PyResult<PyRepeatedCircuit> {
+    let basis = parse_basis(basis)?;
+    let schedule = parse_schedule(schedule)?;
+    let c = &code.inner;
+    Ok(PyRepeatedCircuit {
+        inner: match MemoryNoise::of(noise) {
+            MemoryNoise::Plain(n) => qec::css_code_memory_repeated(c, rounds, &n, basis, schedule),
+            MemoryNoise::Erasure(e) => {
+                qec::css_code_memory_erasure_repeated(c, rounds, &e, basis, schedule)
+            }
+        }
+        .raise()?,
+    })
+}
+
+fn parse_schedule(schedule: Option<ScheduleArg>) -> PyResult<CssSchedule> {
+    Ok(match schedule {
         None => CssSchedule::Greedy,
         Some(ScheduleArg::Name(name)) => match name.as_str() {
             "greedy" => CssSchedule::Greedy,
@@ -1352,9 +2225,6 @@ fn css_code_memory(
                 .map_err(|_| invalid("a schedule by directions lists six directions"))?;
             CssSchedule::Directions(order)
         }
-    };
-    Ok(PyDetectorCircuit {
-        inner: qec::css_code_memory_with(&code.inner, rounds, &noise, basis, schedule).raise()?,
     })
 }
 
@@ -1386,8 +2256,9 @@ impl PyLogicalErrorRate {
 
 /// A repetition-code memory experiment: `distance` data qubits and
 /// `distance − 1` ancillas measuring neighbouring ZZ parities for
-/// `rounds` rounds; `noise` is a `CircuitNoise` or one probability for
-/// every kind of noise.
+/// `rounds` rounds; `noise` is a `CircuitNoise`, one probability for
+/// every kind of noise, or an `ErasureNoise` (whose heralds become
+/// detectors of their rounds).
 #[pyfunction]
 #[pyo3(signature = (distance, rounds, noise = None))]
 fn repetition_code_memory(
@@ -1395,15 +2266,61 @@ fn repetition_code_memory(
     rounds: usize,
     noise: Option<NoiseArg>,
 ) -> PyResult<PyDetectorCircuit> {
-    let noise = noise.map(NoiseArg::model).unwrap_or_default();
     Ok(PyDetectorCircuit {
-        inner: qec::repetition_code_memory(distance, rounds, &noise).raise()?,
+        inner: match MemoryNoise::of(noise) {
+            MemoryNoise::Plain(n) => qec::repetition_code_memory(distance, rounds, &n),
+            MemoryNoise::Erasure(e) => qec::repetition_code_memory_erasure(distance, rounds, &e),
+        }
+        .raise()?,
+    })
+}
+
+/// `repetition_code_memory` with rounds 2 to `rounds` as one repeated
+/// block, for up to 10⁷ rounds; expanded it is the same circuit.
+#[pyfunction]
+#[pyo3(signature = (distance, rounds, noise = None))]
+fn repetition_code_memory_repeated(
+    distance: usize,
+    rounds: usize,
+    noise: Option<NoiseArg>,
+) -> PyResult<PyRepeatedCircuit> {
+    Ok(PyRepeatedCircuit {
+        inner: match MemoryNoise::of(noise) {
+            MemoryNoise::Plain(n) => qec::repetition_code_memory_repeated(distance, rounds, &n),
+            MemoryNoise::Erasure(e) => {
+                qec::repetition_code_memory_erasure_repeated(distance, rounds, &e)
+            }
+        }
+        .raise()?,
+    })
+}
+
+/// `surface_code_memory` with rounds 2 to `rounds` as one repeated block,
+/// for up to 10⁷ rounds; expanded it is the same circuit.
+#[pyfunction]
+#[pyo3(signature = (distance, rounds, noise = None, basis = "z"))]
+fn surface_code_memory_repeated(
+    distance: usize,
+    rounds: usize,
+    noise: Option<NoiseArg>,
+    basis: &str,
+) -> PyResult<PyRepeatedCircuit> {
+    let basis = parse_basis(basis)?;
+    Ok(PyRepeatedCircuit {
+        inner: match MemoryNoise::of(noise) {
+            MemoryNoise::Plain(n) => qec::surface_code_memory_repeated(distance, rounds, &n, basis),
+            MemoryNoise::Erasure(e) => {
+                qec::surface_code_memory_erasure_repeated(distance, rounds, &e, basis)
+            }
+        }
+        .raise()?,
     })
 }
 
 /// A rotated surface-code memory experiment of odd `distance` protecting
 /// `|0⟩_L` (`basis="z"`: Z-type detectors, the logical Z as observable 0)
-/// or `|+⟩_L` (`basis="x"`: X-type detectors, the logical X).
+/// or `|+⟩_L` (`basis="x"`: X-type detectors, the logical X); `noise` as
+/// for `repetition_code_memory`.
 #[pyfunction]
 #[pyo3(signature = (distance, rounds, noise = None, basis = "z"))]
 fn surface_code_memory(
@@ -1413,9 +2330,14 @@ fn surface_code_memory(
     basis: &str,
 ) -> PyResult<PyDetectorCircuit> {
     let basis = parse_basis(basis)?;
-    let noise = noise.map(NoiseArg::model).unwrap_or_default();
     Ok(PyDetectorCircuit {
-        inner: qec::surface_code_memory_with(distance, rounds, &noise, basis).raise()?,
+        inner: match MemoryNoise::of(noise) {
+            MemoryNoise::Plain(n) => qec::surface_code_memory_with(distance, rounds, &n, basis),
+            MemoryNoise::Erasure(e) => {
+                qec::surface_code_memory_erasure(distance, rounds, &e, basis)
+            }
+        }
+        .raise()?,
     })
 }
 
@@ -1423,31 +2345,42 @@ fn surface_code_memory(
 /// decomposed detector error model (`"union_find"`, `"matching"`, or
 /// `"correlated_matching"` with the parts of each error) or of its whole
 /// model (`"bposd"`, default options) and count the logical failures.
-/// Every decoder sees the same shots.
+/// `"window_matching"` and `"window_bposd"` decode in sliding windows of
+/// `window` rounds committing `commit` (default: half, rounded up);
+/// `"parallel_window_matching"` and `"parallel_window_bposd"` in parallel
+/// windows committing `commit` rounds with `buffer` (default: `commit`)
+/// on each side. Every decoder sees the same shots. A `RepeatedCircuit`
+/// is sampled as it runs and decoded on its folded model. A circuit with
+/// herald detectors (`heralded_error_model`) is decoded by a
+/// `ConditionedDecoder` (`"union_find"`, `"matching"` or `"bposd"`); the
+/// other decoders refuse it.
 #[pyfunction]
-#[pyo3(signature = (circuit, shots, seed = 0, decoder = "union_find"))]
+#[pyo3(signature = (
+    circuit, shots, seed = 0, decoder = "union_find", window = None, commit = None, buffer = None
+))]
+#[allow(clippy::too_many_arguments)]
 fn logical_error_rate(
     py: Python<'_>,
-    circuit: &PyDetectorCircuit,
+    circuit: AnyCircuit<'_>,
     shots: usize,
     seed: u64,
     decoder: &str,
+    window: Option<usize>,
+    commit: Option<usize>,
+    buffer: Option<usize>,
 ) -> PyResult<PyLogicalErrorRate> {
-    let kind = match decoder {
-        "union_find" => DecoderChoice::UnionFind,
-        "matching" => DecoderChoice::Matching,
-        "correlated_matching" => DecoderChoice::CorrelatedMatching,
-        "bposd" => DecoderChoice::BpOsd,
-        other => {
-            return Err(invalid(format!(
-                "unknown decoder {other:?}; use \"union_find\", \"matching\", \"correlated_matching\" or \"bposd\""
-            )));
+    let kind = decoder_choice(decoder, window, commit, buffer)?;
+    let r = match &circuit {
+        AnyCircuit::Flat(c) => {
+            let c = &c.inner;
+            py.detach(|| qec::logical_error_rate_using(c, shots, seed, kind))
         }
-    };
-    let c = &circuit.inner;
-    let r = py
-        .detach(|| qec::logical_error_rate_using(c, shots, seed, kind))
-        .raise()?;
+        AnyCircuit::Repeated(c) => {
+            let c = &c.get().inner;
+            py.detach(|| qec::logical_error_rate_repeated(c, shots, seed, kind))
+        }
+    }
+    .raise()?;
     Ok(PyLogicalErrorRate {
         shots: r.shots,
         errors: r.errors,
@@ -1456,9 +2389,221 @@ fn logical_error_rate(
     })
 }
 
+/// A flat or a repeated circuit.
+#[derive(FromPyObject)]
+enum AnyCircuit<'py> {
+    Flat(PyRef<'py, PyDetectorCircuit>),
+    Repeated(Bound<'py, PyRepeatedCircuit>),
+}
+
+/// A decoder by name.
+fn decoder_choice(
+    decoder: &str,
+    window: Option<usize>,
+    commit: Option<usize>,
+    buffer: Option<usize>,
+) -> PyResult<DecoderChoice> {
+    let windowed = decoder.starts_with("window_");
+    let parallel = decoder.starts_with("parallel_window_");
+    if !windowed && !parallel && (window.is_some() || commit.is_some() || buffer.is_some()) {
+        return Err(invalid(format!(
+            "window, commit and buffer apply to the window decoders, not {decoder:?}"
+        )));
+    }
+    if windowed && buffer.is_some() {
+        return Err(invalid(format!(
+            "{decoder:?} slides windows of `window` rounds; buffer applies to parallel windows"
+        )));
+    }
+    if parallel && window.is_some() {
+        return Err(invalid(format!(
+            "{decoder:?} takes commit and buffer, not a window"
+        )));
+    }
+    let halves = || -> PyResult<(usize, usize)> {
+        let c = commit.ok_or_else(|| invalid(format!("{decoder:?} needs commit")))?;
+        Ok((c, buffer.unwrap_or(c)))
+    };
+    let sizes = || -> PyResult<(usize, usize)> {
+        let w = window.ok_or_else(|| invalid(format!("{decoder:?} needs a window")))?;
+        Ok((w, commit.unwrap_or(WindowOptions::new(w).commit)))
+    };
+    Ok(match decoder {
+        "union_find" => DecoderChoice::UnionFind,
+        "matching" => DecoderChoice::Matching,
+        "correlated_matching" => DecoderChoice::CorrelatedMatching,
+        "bposd" => DecoderChoice::BpOsd,
+        "window_matching" => {
+            let (window, commit) = sizes()?;
+            DecoderChoice::WindowMatching { window, commit }
+        }
+        "window_bposd" => {
+            let (window, commit) = sizes()?;
+            DecoderChoice::WindowBpOsd { window, commit }
+        }
+        "parallel_window_matching" => {
+            let (commit, buffer) = halves()?;
+            DecoderChoice::ParallelWindowMatching { commit, buffer }
+        }
+        "parallel_window_bposd" => {
+            let (commit, buffer) = halves()?;
+            DecoderChoice::ParallelWindowBpOsd { commit, buffer }
+        }
+        other => {
+            return Err(invalid(format!(
+                "unknown decoder {other:?}; use \"union_find\", \"matching\", \"correlated_matching\", \"bposd\", \"window_matching\", \"window_bposd\", \"parallel_window_matching\" or \"parallel_window_bposd\""
+            )));
+        }
+    })
+}
+
+/// The logical failure probability per shot of the circuits
+/// `circuit_at(p)` at `target`, by the splitting method of Bravyi and
+/// Vargo from `start` (where it is sampled directly): Metropolis chains
+/// over the failing error configurations at falling rates, the ratios of
+/// consecutive failure probabilities by Bennett's acceptance ratio. A dict
+/// with `rate`, `standard_error`, `log_standard_error`, `start` (the
+/// direct sampling) and `rates` (per rate: `p`, `ratio`,
+/// `log_ratio_error`, `acceptance`, `mean_weight`, `weight_spread`), and
+/// `decodes`. `circuit_at` must give circuits with the same errors at
+/// every rate.
+#[pyfunction]
+#[pyo3(signature = (
+    circuit_at, start, target, decoder = "matching", start_shots = 100_000, chains = 16,
+    steps = 20_000, burn_in = 5000, seed = 0
+))]
+#[allow(clippy::too_many_arguments)]
+fn splitting_failure_rate<'py>(
+    py: Python<'py>,
+    circuit_at: Py<PyAny>,
+    start: f64,
+    target: f64,
+    decoder: &str,
+    start_shots: usize,
+    chains: usize,
+    steps: usize,
+    burn_in: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let kind = decoder_choice(decoder, None, None, None)?;
+    let options = qec::SplittingOptions {
+        start_shots,
+        chains,
+        steps,
+        burn_in,
+        seed,
+    };
+    let at = |p: f64| -> metatron_qso::Result<DetectorCircuit> {
+        Python::attach(|py| {
+            py.check_signals()?;
+            circuit_at
+                .call1(py, (p,))
+                .and_then(|c| Ok(c.extract::<PyRef<'_, PyDetectorCircuit>>(py)?.inner.clone()))
+        })
+        .map_err(|e| metatron_qso::QsoError::invalid("circuit_at", e.to_string()))
+    };
+    let r = py
+        .detach(|| qec::splitting_failure_rate(&at, kind, start, target, &options))
+        .raise()?;
+    let rates = PyList::empty(py);
+    for x in &r.rates {
+        rates.append(pydict!(py, {
+            "p" => x.p,
+            "ratio" => x.ratio,
+            "log_ratio_error" => x.log_ratio_error,
+            "acceptance" => x.acceptance,
+            "mean_weight" => x.mean_weight,
+            "weight_spread" => x.weight_spread,
+        }))?;
+    }
+    Ok(pydict!(py, {
+        "p" => r.p,
+        "rate" => r.rate,
+        "standard_error" => r.standard_error,
+        "log_standard_error" => r.log_standard_error,
+        "start" => PyLogicalErrorRate {
+            shots: r.start.shots,
+            errors: r.start.errors,
+            rate: r.start.rate,
+            standard_error: r.start.standard_error,
+        },
+        "rates" => rates,
+        "decodes" => r.decodes,
+    }))
+}
+
+/// Every error configuration of at most `max_weight` errors of the
+/// circuit's detector error model, decoded: a dict with `rate` (their
+/// failure probability), `remainder` (the probability of all heavier
+/// configurations, so the exact rate lies in `[rate, rate + remainder]`),
+/// `failing` and `by_weight` (per weight) and `configurations`.
+#[pyfunction]
+#[pyo3(signature = (circuit, max_weight, decoder = "matching"))]
+fn enumerated_failure_rate<'py>(
+    py: Python<'py>,
+    circuit: &PyDetectorCircuit,
+    max_weight: usize,
+    decoder: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let kind = decoder_choice(decoder, None, None, None)?;
+    let c = &circuit.inner;
+    let r = py
+        .detach(|| qec::enumerated_failure_rate(c, kind, max_weight))
+        .raise()?;
+    Ok(pydict!(py, {
+        "rate" => r.rate,
+        "remainder" => r.remainder,
+        "failing" => r.failing,
+        "by_weight" => r.by_weight,
+        "configurations" => r.configurations,
+    }))
+}
+
+/// The leading term of the failure probability: the distance, the fewest
+/// errors that fail (`weight`), the logical errors of at most `2⌈d/2⌉`
+/// errors, the failing configurations of that weight (all of them when the
+/// configurations of at most `⌈d/2⌉` errors number at most
+/// `max_configurations`, `exhaustive`; otherwise among the subsets of the
+/// logical errors, a lower bound for BP+OSD and unequal weights) and their
+/// summed probability `leading_term` (`A·p^w`) and `probability` (with
+/// the factors `1 − p` of the other errors: their exact share of the
+/// failure probability, a lower bound), as a dict (with `work`, the sets
+/// the enumeration visited, at most `max_work`).
+#[pyfunction]
+#[pyo3(signature = (circuit, decoder = "matching", max_work = 1_073_741_824, max_configurations = 16_777_216))]
+fn leading_failures<'py>(
+    py: Python<'py>,
+    circuit: &PyDetectorCircuit,
+    decoder: &str,
+    max_work: u64,
+    max_configurations: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let kind = decoder_choice(decoder, None, None, None)?;
+    let c = &circuit.inner;
+    let r = py
+        .detach(|| qec::leading_failures(c, kind, max_work, max_configurations))
+        .raise()?;
+    Ok(pydict!(py, {
+        "distance" => r.distance,
+        "weight" => r.weight,
+        "exhaustive" => r.exhaustive,
+        "logicals" => r.logicals,
+        "configurations" => r.configurations,
+        "leading_term" => r.leading_term,
+        "probability" => r.probability,
+        "work" => r.work,
+    }))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(splitting_failure_rate, m)?)?;
+    m.add_function(wrap_pyfunction!(enumerated_failure_rate, m)?)?;
+    m.add_function(wrap_pyfunction!(leading_failures, m)?)?;
     m.add_class::<PyDetectorCircuit>()?;
     m.add_class::<PyCircuitNoise>()?;
+    m.add_class::<PyErasureNoise>()?;
+    m.add_class::<PyHeraldedErrorModel>()?;
+    m.add_class::<PyConditionedDecoder>()?;
     m.add_class::<PyDetectorErrorModel>()?;
     m.add_class::<PyUnionFindDecoder>()?;
     m.add_class::<PyMatchingDecoder>()?;
@@ -1472,12 +2617,17 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(explain_errors, m)?)?;
     m.add_function(wrap_pyfunction!(graphlike_distance, m)?)?;
     m.add_class::<PyBpOsdDecoder>()?;
+    m.add_class::<PyWindowDecoder>()?;
     m.add_class::<PyBpOsdOutcome>()?;
     m.add_class::<PyCssCode>()?;
     m.add_class::<PyLogicalErrorRate>()?;
+    m.add_class::<PyRepeatedCircuit>()?;
     m.add_function(wrap_pyfunction!(repetition_code_memory, m)?)?;
     m.add_function(wrap_pyfunction!(surface_code_memory, m)?)?;
     m.add_function(wrap_pyfunction!(css_code_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(repetition_code_memory_repeated, m)?)?;
+    m.add_function(wrap_pyfunction!(surface_code_memory_repeated, m)?)?;
+    m.add_function(wrap_pyfunction!(css_code_memory_repeated, m)?)?;
     m.add_function(wrap_pyfunction!(logical_error_rate, m)?)?;
     Ok(())
 }

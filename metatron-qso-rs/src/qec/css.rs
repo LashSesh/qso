@@ -1,9 +1,13 @@
 //! CSS codes given by their checks: triangular colour codes, bivariate
 //! bicycle codes, and memory experiments for any of them.
 
-use super::circuit::{DetectorCircuit, MAX_OBSERVABLES, Noise};
-use super::codes::{CircuitNoise, MAX_DISTANCE, MemoryBasis, Noisy, check_rounds, check_size};
+use super::circuit::{DetectorCircuit, MAX_OBSERVABLES};
+use super::codes::{
+    CircuitNoise, ErasureNoise, MAX_DISTANCE, MemoryBasis, Noisy, Rounds, check_rounds, check_size,
+    repeated,
+};
 use super::gf2::{self, Basis};
+use super::repeat::RepeatedCircuit;
 use crate::error::{QsoError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -401,10 +405,7 @@ pub fn css_code_memory(
     noise: &CircuitNoise,
     basis: MemoryBasis,
 ) -> Result<DetectorCircuit> {
-    check_rounds(rounds)?;
-    check_logicals(code)?;
-    check_size(rounds, |r| build_css(code, r, noise, basis))?;
-    build_css(code, rounds, noise, basis)
+    css_code_memory_with(code, rounds, noise, basis, CssSchedule::Greedy)
 }
 
 fn check_logicals(code: &CssCode) -> Result<()> {
@@ -438,11 +439,66 @@ pub fn css_code_memory_with(
     basis: MemoryBasis,
     schedule: CssSchedule,
 ) -> Result<DetectorCircuit> {
+    css_code_memory_erasure(code, rounds, &ErasureNoise::plain(noise), basis, schedule)
+}
+
+/// [`css_code_memory_with`] with erasure-biased noise: every erasure's
+/// herald is a detector of its round, declared right before the round's
+/// other detectors. With share 0 the circuit is that of
+/// [`css_code_memory_with`].
+pub fn css_code_memory_erasure(
+    code: &CssCode,
+    rounds: usize,
+    noise: &ErasureNoise,
+    basis: MemoryBasis,
+    schedule: CssSchedule,
+) -> Result<DetectorCircuit> {
+    check_rounds(rounds)?;
+    let build = css_builder(code, noise, basis, schedule)?;
+    check_size(rounds, |r| Ok(build(r)?.0))?;
+    Ok(build(rounds)?.0)
+}
+
+/// [`css_code_memory_with`] with rounds 2 to `rounds` as one repeated
+/// block, for up to [`super::MAX_REPEATED_ROUNDS`] rounds; expanded it is
+/// the same circuit.
+pub fn css_code_memory_repeated(
+    code: &CssCode,
+    rounds: usize,
+    noise: &CircuitNoise,
+    basis: MemoryBasis,
+    schedule: CssSchedule,
+) -> Result<RepeatedCircuit> {
+    css_code_memory_erasure_repeated(code, rounds, &ErasureNoise::plain(noise), basis, schedule)
+}
+
+/// [`css_code_memory_erasure`] with rounds 2 to `rounds` as one repeated
+/// block; expanded it is the same circuit.
+pub fn css_code_memory_erasure_repeated(
+    code: &CssCode,
+    rounds: usize,
+    noise: &ErasureNoise,
+    basis: MemoryBasis,
+    schedule: CssSchedule,
+) -> Result<RepeatedCircuit> {
+    let build = css_builder(code, noise, basis, schedule)?;
+    repeated(rounds, build)
+}
+
+/// The rounds of a memory experiment of `code` with the CNOTs of
+/// `schedule`, once the code and schedule are checked.
+type CssBuilder<'a> = Box<dyn Fn(usize) -> Result<Rounds> + 'a>;
+
+fn css_builder<'a>(
+    code: &'a CssCode,
+    noise: &'a ErasureNoise,
+    basis: MemoryBasis,
+    schedule: CssSchedule,
+) -> Result<CssBuilder<'a>> {
+    check_logicals(code)?;
     match schedule {
-        CssSchedule::Greedy => css_code_memory(code, rounds, noise, basis),
+        CssSchedule::Greedy => Ok(Box::new(move |r| build_css(code, r, noise, basis))),
         CssSchedule::Directions(order) => {
-            check_rounds(rounds)?;
-            check_logicals(code)?;
             let Some(faces) = &code.faces else {
                 return Err(QsoError::invalid(
                     "schedule",
@@ -468,21 +524,20 @@ pub fn css_code_memory_with(
                         .collect()
                 })
                 .collect();
-            let build = |r: usize| build_layered(code, r, noise, basis, &layers, &layers);
-            check_size(rounds, build)?;
-            build(rounds)
+            Ok(Box::new(move |r| {
+                build_layered(code, r, noise, basis, &layers, &layers)
+            }))
         }
         CssSchedule::Bicycle => {
-            check_rounds(rounds)?;
-            check_logicals(code)?;
             let Some(bicycle) = &code.bicycle else {
                 return Err(QsoError::invalid(
                     "schedule",
                     "the bicycle schedule needs a bivariate bicycle code with three monomials in each polynomial",
                 ));
             };
-            check_size(rounds, |r| build_bicycle(code, bicycle, r, noise, basis))?;
-            build_bicycle(code, bicycle, rounds, noise, basis)
+            Ok(Box::new(move |r| {
+                build_bicycle(code, bicycle, r, noise, basis)
+            }))
         }
     }
 }
@@ -492,9 +547,9 @@ fn build_bicycle(
     code: &CssCode,
     bicycle: &Bicycle,
     rounds: usize,
-    noise: &CircuitNoise,
+    noise: &ErasureNoise,
     basis: MemoryBasis,
-) -> Result<DetectorCircuit> {
+) -> Result<Rounds> {
     let x_basis = basis == MemoryBasis::X;
     let Bicycle { l, m, a, b } = *bicycle;
     let lm = l * m;
@@ -521,10 +576,7 @@ fn build_bicycle(
     let xs: Vec<usize> = checks.iter().map(|&c| x_anc(c)).collect();
     let zs: Vec<usize> = checks.iter().map(|&c| z_anc(c)).collect();
     let data: Vec<usize> = (0..n).collect();
-    let mut q = Noisy {
-        c: DetectorCircuit::new(2 * n)?,
-        noise,
-    };
+    let mut q = Noisy::new(DetectorCircuit::new(2 * n)?, noise);
     q.reset(&(0..2 * n).collect::<Vec<_>>())?;
     if x_basis {
         q.h(&data)?;
@@ -569,7 +621,8 @@ fn build_bicycle(
     };
     let mut previous: Option<Vec<usize>> = None;
     for _ in 0..rounds {
-        q.c.noise(Noise::Depolarize1(noise.before_round), &data)?;
+        q.mark();
+        q.before_round(&data)?;
         // Round 1: X ancillas to |+⟩.
         q.reset(&xs)?;
         q.h(&xs)?;
@@ -587,6 +640,7 @@ fn build_bicycle(
         let x_results = q.measure(&xs)?;
         q.reset(&zs)?;
         let detected = if x_basis { x_results } else { z_results };
+        q.flush()?;
         for (c, &r) in detected.iter().enumerate() {
             match &previous {
                 None => q.c.detector(&[r])?,
@@ -595,11 +649,13 @@ fn build_bicycle(
         }
         previous = Some(detected);
     }
+    q.mark();
     let last = previous.expect("at least one round");
     if x_basis {
         q.h(&data)?;
     }
     let measured = q.measure(&data)?;
+    q.flush()?;
     let checks_of_basis = if x_basis {
         &code.x_checks
     } else {
@@ -618,15 +674,15 @@ fn build_bicycle(
     for (i, lg) in logicals.iter().enumerate() {
         q.c.observable(i, &lg.iter().map(|&d| measured[d]).collect::<Vec<_>>())?;
     }
-    Ok(q.c)
+    Ok((q.c, q.marks))
 }
 
 fn build_css(
     code: &CssCode,
     rounds: usize,
-    noise: &CircuitNoise,
+    noise: &ErasureNoise,
     basis: MemoryBasis,
-) -> Result<DetectorCircuit> {
+) -> Result<Rounds> {
     let x_layers = layers(&code.x_checks, code.n);
     let z_layers = layers(&code.z_checks, code.n);
     build_layered(code, rounds, noise, basis, &x_layers, &z_layers)
@@ -637,19 +693,16 @@ fn build_css(
 fn build_layered(
     code: &CssCode,
     rounds: usize,
-    noise: &CircuitNoise,
+    noise: &ErasureNoise,
     basis: MemoryBasis,
     x_layers: &[Vec<(usize, usize)>],
     z_layers: &[Vec<(usize, usize)>],
-) -> Result<DetectorCircuit> {
+) -> Result<Rounds> {
     let x_basis = basis == MemoryBasis::X;
     let n = code.n;
     let (rx, rz) = (code.x_checks.len(), code.z_checks.len());
     let total = n + rx + rz;
-    let mut b = Noisy {
-        c: DetectorCircuit::new(total)?,
-        noise,
-    };
+    let mut b = Noisy::new(DetectorCircuit::new(total)?, noise);
     let data: Vec<usize> = (0..n).collect();
     let x_anc: Vec<usize> = (n..n + rx).collect();
     let all_anc: Vec<usize> = (n..total).collect();
@@ -666,7 +719,8 @@ fn build_layered(
     let detected_offset = if x_basis { 0 } else { rx };
     let mut previous: Option<Vec<usize>> = None;
     for _ in 0..rounds {
-        b.c.noise(Noise::Depolarize1(noise.before_round), &data)?;
+        b.mark();
+        b.before_round(&data)?;
         if rx > 0 {
             b.h(&x_anc)?;
             for layer in x_layers {
@@ -681,6 +735,7 @@ fn build_layered(
                 .collect::<Vec<_>>())?;
         }
         let m = b.measure(&all_anc)?;
+        b.flush()?;
         for c in 0..detected.len() {
             let r = m[detected_offset + c];
             match &previous {
@@ -691,11 +746,13 @@ fn build_layered(
         b.reset(&all_anc)?;
         previous = Some(m);
     }
+    b.mark();
     let last = previous.expect("at least one round");
     if x_basis {
         b.h(&data)?;
     }
     let m = b.measure(&data)?;
+    b.flush()?;
     for (c, support) in detected.iter().enumerate() {
         let mut recs = vec![last[detected_offset + c]];
         recs.extend(support.iter().map(|&q| m[q]));
@@ -709,7 +766,7 @@ fn build_layered(
     for (i, l) in logicals.iter().enumerate() {
         b.c.observable(i, &l.iter().map(|&q| m[q]).collect::<Vec<_>>())?;
     }
-    Ok(b.c)
+    Ok((b.c, b.marks))
 }
 
 #[cfg(test)]

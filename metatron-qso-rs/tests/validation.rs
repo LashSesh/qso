@@ -1999,3 +1999,925 @@ fn nested_commutator_bounds_of_higher_orders_hold_and_fall_as_the_error() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Transport to a trap (1.63): exact rationals, complete graphs on orbitals,
+// hypercubes on orbitals.
+// ---------------------------------------------------------------------------
+
+mod transport {
+    use metatron_qso::graph::{Graph, generators};
+    use metatron_qso::walks::symmetric::{HypercubeOpenWalk, SymmetricOpenWalk};
+    use metatron_qso::walks::{DephasingWalk, Generator, TransportOptions, TransportResult};
+
+    fn opts() -> TransportOptions {
+        TransportOptions::default()
+    }
+
+    fn check(r: &TransportResult, eta: f64, tau: f64, eta_tol: f64, tau_tol: f64, what: &str) {
+        assert!(
+            (r.efficiency - eta).abs() <= eta_tol,
+            "{what}: η {:.16e} against {eta:.16e}",
+            r.efficiency
+        );
+        let t = r.arrival_time.expect("an arrival time");
+        assert!(
+            ((t - tau) / tau).abs() <= tau_tol,
+            "{what}: τ {t:.16e} against {tau:.16e}"
+        );
+        // The error estimate adds the disagreement of the adjoint and the
+        // forward solve, which grows with the condition (K₂₀₄₈ with
+        // dephasing everywhere, τ ≈ 10⁶: 1.3e-12, with η off by 4e-13).
+        assert!(r.error <= 1e-11, "{what}: error {:e}", r.error);
+    }
+
+    /// The detuned dimer: start at energy 3, trap (κ = 1) at energy 0, loss
+    /// 1/20 on both sites, dephasing `g`: η, τ and lost are rationals
+    /// (SymPy).
+    #[test]
+    fn the_detuned_dimer_in_exact_rationals() {
+        let table = [
+            (0.0, 224000.0 / 290427.0, 9200540.0 / 2032989.0),
+            (1.0, 32000.0 / 38881.0, 139260.0 / 38881.0),
+            (3.0, 288000.0 / 348689.0, 100414940.0 / 28243809.0),
+            (10.0, 7072000.0 / 9575681.0, 11335156860.0 / 2116225501.0),
+            (
+                100.0,
+                64672000.0 / 235515281.0,
+                7074070324860.0 / 475976382901.0,
+            ),
+        ];
+        let rounded = [
+            (0.771278, 4.5256),
+            (0.823024, 3.5817),
+            (0.825951, 3.5553),
+            (0.738538, 5.3563),
+            (0.274598, 14.8622),
+        ];
+        for generator in [Generator::Adjacency, Generator::Laplacian] {
+            for (&(g, eta, tau), &(eta4, tau4)) in table.iter().zip(&rounded) {
+                let r = DephasingWalk::new(&generators::path(2), generator, 1.0, g)
+                    .unwrap()
+                    .with_site_energies(&[3.0, 0.0])
+                    .unwrap()
+                    .with_traps(&[(1, 1.0)])
+                    .unwrap()
+                    .with_losses(&[0.05; 2])
+                    .unwrap()
+                    .transport(0, &opts())
+                    .unwrap();
+                check(&r, eta, tau, 1e-13, 1e-11, &format!("dimer at {g}"));
+                assert!((r.lost - (1.0 - eta)).abs() <= 1e-13);
+                assert_eq!(r.dark, 0.0);
+                assert!((r.efficiency - eta4).abs() < 5e-7);
+                assert!((r.arrival_time.unwrap() - tau4).abs() < 5e-5);
+            }
+        }
+        // The best rate 39/20 with η* = 800/963 and τ* = 3320/963.
+        let best = DephasingWalk::new(&generators::path(2), Generator::Adjacency, 1.0, 0.0)
+            .unwrap()
+            .with_site_energies(&[3.0, 0.0])
+            .unwrap()
+            .with_traps(&[(1, 1.0)])
+            .unwrap()
+            .with_losses(&[0.05; 2])
+            .unwrap()
+            .optimal_dephasing(0, 0.01, 100.0, &opts())
+            .unwrap();
+        assert!(best.interior);
+        assert!((best.rate / 1.95 - 1.0).abs() < 1e-6, "{}", best.rate);
+        assert!((best.result.efficiency - 800.0 / 963.0).abs() <= 1e-13);
+        // η is flat at its maximum, so the rate is known to about 1e-7
+        // relative only, and τ moves with it at dτ/dγ ≈ 0.0142.
+        let tau = best.result.arrival_time.unwrap();
+        let slack = 1e-9 * 3320.0 / 963.0 + 0.015 * (best.rate - 1.95).abs();
+        assert!((tau - 3320.0 / 963.0).abs() <= slack, "τ* {tau}");
+    }
+
+    /// `K_N` (`H = −A`, start 0, trap 1) on the orbitals of the stabiliser
+    /// of the points `0..fixed`.
+    fn complete(n: usize, fixed: usize) -> SymmetricOpenWalk {
+        let swap: Vec<usize> = (0..n)
+            .map(|u| match u {
+                _ if u == fixed => fixed + 1,
+                _ if u == fixed + 1 => fixed,
+                _ => u,
+            })
+            .collect();
+        let cycle: Vec<usize> = (0..n)
+            .map(|u| {
+                if u < fixed {
+                    u
+                } else if u + 1 < n {
+                    u + 1
+                } else {
+                    fixed
+                }
+            })
+            .collect();
+        SymmetricOpenWalk::new(
+            &generators::complete(n),
+            Generator::Adjacency,
+            1.0,
+            &[],
+            &[swap, cycle],
+        )
+        .unwrap()
+        .with_traps(&[(1, 1.0)])
+        .unwrap()
+    }
+
+    /// τ with dephasing `g` at node 2 of `K_N` (SymPy).
+    fn tau_one(n: f64, g: f64) -> f64 {
+        let num =
+            2.0 * n.powi(3) * g * g + 4.0 * n.powi(3) * g - 10.0 * n * n * g * g - 16.0 * n * n * g
+                + 4.0 * n * n
+                + 19.0 * n * g * g
+                + 28.0 * n * g
+                - 8.0 * n
+                - 12.0 * g * g
+                - 20.0 * g
+                + 4.0;
+        num / (2.0 * g * (n - 2.0) * (n - 1.0) * (g + 2.0))
+    }
+
+    /// Values on the start 0, the trap 1 and the rest.
+    fn classes(n: usize, v: [f64; 3]) -> Vec<f64> {
+        (0..n).map(|u| v[u.min(2)]).collect()
+    }
+
+    fn complete_cases(n: usize) {
+        let o = opts();
+        let nf = n as f64;
+        // Without dephasing (Caruso et al.): η = 1/(N − 1).
+        let r = complete(n, 2).transport(0, &o).unwrap();
+        let tau = (nf * nf - 2.0 * nf + 3.0) / (2.0 * (nf - 1.0));
+        check(
+            &r,
+            1.0 / (nf - 1.0),
+            tau,
+            1e-12,
+            1e-10,
+            &format!("K{n} none"),
+        );
+        assert!((r.dark - (nf - 2.0) / (nf - 1.0)).abs() <= 1e-12);
+        // Dephasing 0.8 at node 2: η = 1/(N − 2), 17 orbitals.
+        let mut deph = vec![0.0; n];
+        deph[2] = 0.8;
+        let r = complete(n, 3)
+            .with_node_dephasing(&deph)
+            .unwrap()
+            .transport(0, &o)
+            .unwrap();
+        check(
+            &r,
+            1.0 / (nf - 2.0),
+            tau_one(nf, 0.8),
+            1e-12,
+            1e-10,
+            &format!("K{n} one"),
+        );
+        // Dephasing 1 everywhere: η = 1, τ = N(N + 2)/4.
+        let r = complete(n, 2)
+            .with_node_dephasing(&vec![1.0; n])
+            .unwrap()
+            .transport(0, &o)
+            .unwrap();
+        check(
+            &r,
+            1.0,
+            nf * (nf + 2.0) / 4.0,
+            1e-12,
+            1e-10,
+            &format!("K{n} all"),
+        );
+    }
+
+    #[test]
+    fn complete_graphs_on_orbitals_at_1024_and_2048_nodes() {
+        for n in [1024, 2048] {
+            complete_cases(n);
+        }
+        // The SymPy systems at N = 1024.
+        let o = opts();
+        let n = 1024;
+        let uniform = complete(n, 2)
+            .with_losses(&vec![0.05; n])
+            .unwrap()
+            .with_node_dephasing(&vec![1.0; n])
+            .unwrap()
+            .transport(0, &o)
+            .unwrap();
+        check(
+            &uniform,
+            7.614_646_576_930_854e-5,
+            19.996716309063632,
+            1e-14,
+            1e-11,
+            "uniform K1024",
+        );
+        let classes_walk = complete(n, 2)
+            .with_traps(&[(1, 1.5)])
+            .unwrap()
+            .with_site_energies(&classes(n, [0.5, -1.0, 0.25]))
+            .unwrap()
+            .with_losses(&classes(n, [0.1, 0.02, 0.05]))
+            .unwrap()
+            .with_node_dephasing(&classes(n, [0.5, 2.0, 1.0]))
+            .unwrap()
+            .transport(0, &o)
+            .unwrap();
+        check(
+            &classes_walk,
+            3.498_010_816_826_605e-5,
+            10.172870833895368,
+            1e-14,
+            1e-11,
+            "classes K1024",
+        );
+    }
+
+    #[test]
+    fn hypercube_q20_on_orbitals() {
+        let o = opts();
+        // Coherent: equal to the column chain.
+        let r = HypercubeOpenWalk::new(20, 1.0, 0.0, 0.0)
+            .unwrap()
+            .with_traps(&[(20, 1.0)])
+            .unwrap()
+            .transport(&o)
+            .unwrap();
+        check(&r, 1.0, 10.760164716, 1e-11, 1e-8, "Q20 coherent");
+        let edges: Vec<(usize, usize, f64)> = (0..20)
+            .map(|k| (k, k + 1, (((k + 1) * (20 - k)) as f64).sqrt()))
+            .collect();
+        let chain = DephasingWalk::new(
+            &Graph::from_weighted_edges(21, &edges).unwrap(),
+            Generator::Adjacency,
+            1.0,
+            0.0,
+        )
+        .unwrap()
+        .with_traps(&[(20, 1.0)])
+        .unwrap()
+        .transport(0, &o)
+        .unwrap();
+        assert!((chain.efficiency - r.efficiency).abs() <= 1e-11);
+        assert!((chain.arrival_time.unwrap() / r.arrival_time.unwrap() - 1.0).abs() <= 1e-9);
+        // Loss 0.05 and site dephasing γ.
+        let table = [
+            (0.0, 0.788339765900, 3.869156672),
+            (0.1, 0.610340941731, 2.953654386),
+            (1.0, 0.152832682845, 1.682222886),
+            (10.0, 1.969715302715e-5, 20.52201218),
+        ];
+        for (g, eta, tau) in table {
+            let r = HypercubeOpenWalk::new(20, 1.0, g, 0.0)
+                .unwrap()
+                .with_losses(&[0.05; 21])
+                .unwrap()
+                .with_traps(&[(20, 1.0)])
+                .unwrap()
+                .transport(&o)
+                .unwrap();
+            check(&r, eta, tau, 1e-11, 1e-8, &format!("Q20, γ = {g}"));
+            assert_eq!(r.dimension, 1771);
+        }
+    }
+
+    #[test]
+    // Dense Q₁₀ (1024 nodes): 63 s on one thread in release, far longer in
+    // the single-threaded WebAssembly run.
+    #[cfg_attr(target_arch = "wasm32", ignore)]
+    fn hypercube_q10_on_orbitals_equals_the_dense_path() {
+        let o = opts();
+        let d = 10;
+        let orbital = HypercubeOpenWalk::new(d, 1.0, 1.0, 0.0)
+            .unwrap()
+            .with_losses(&[0.05; 11])
+            .unwrap()
+            .with_traps(&[(d, 1.0)])
+            .unwrap()
+            .transport(&o)
+            .unwrap();
+        let dense = DephasingWalk::new(&generators::hypercube(d), Generator::Adjacency, 1.0, 1.0)
+            .unwrap()
+            .with_losses(&[0.05; 1024])
+            .unwrap()
+            .with_traps(&[(1023, 1.0)])
+            .unwrap()
+            .transport(0, &o)
+            .unwrap();
+        assert!((orbital.efficiency - dense.efficiency).abs() <= 1e-11);
+        assert!((orbital.lost - dense.lost).abs() <= 1e-11);
+        let (a, b) = (orbital.arrival_time.unwrap(), dense.arrival_time.unwrap());
+        assert!((a / b - 1.0).abs() <= 1e-11, "{a} against {b}");
+        assert!((orbital.efficiency - 0.234277029669).abs() <= 1e-11);
+    }
+
+    /// `K_8192` on 10 and 17 orbitals (about 6 GB in `SymmetricOpenWalk::new`).
+    #[test]
+    #[ignore]
+    fn complete_graph_on_8192_nodes_on_orbitals() {
+        let o = opts();
+        let n = 8192;
+        let r = complete(n, 2).transport(0, &o).unwrap();
+        check(
+            &r,
+            1.0 / 8191.0,
+            67092483.0 / 16382.0,
+            1e-12,
+            1e-10,
+            "K8192 none",
+        );
+        let mut deph = vec![0.0; n];
+        deph[2] = 0.8;
+        let r = complete(n, 3)
+            .with_node_dephasing(&deph)
+            .unwrap()
+            .transport(0, &o)
+            .unwrap();
+        check(
+            &r,
+            1.0 / 8190.0,
+            15386788806533.0 / 1878360120.0,
+            1e-12,
+            1e-10,
+            "K8192 one",
+        );
+        let walk = complete(n, 2);
+        let r = walk
+            .clone()
+            .with_node_dephasing(&vec![0.8; n])
+            .unwrap()
+            .transport(0, &o)
+            .unwrap();
+        check(&r, 1.0, 93232922.0 / 5.0, 1e-12, 1e-10, "K8192 all");
+        let r = walk
+            .with_traps(&[(1, 1.5)])
+            .unwrap()
+            .with_site_energies(&classes(n, [0.5, -1.0, 0.25]))
+            .unwrap()
+            .with_losses(&classes(n, [0.1, 0.02, 0.05]))
+            .unwrap()
+            .with_node_dephasing(&classes(n, [0.5, 2.0, 1.0]))
+            .unwrap()
+            .transport(0, &o)
+            .unwrap();
+        check(
+            &r,
+            5.296_733_072_539_545e-7,
+            9.415_971_166_730_365,
+            1e-12,
+            1e-10,
+            "K8192 classes",
+        );
+    }
+
+    /// Capacity: `Q₄₀` and `Q₆₁` with loss 0.05 and dephasing 1 conserve
+    /// the population, and the adjoint and forward solves agree.
+    #[test]
+    #[ignore]
+    fn hypercubes_up_to_61_coordinates() {
+        for d in [40, 61] {
+            let r = HypercubeOpenWalk::new(d, 1.0, 1.0, 0.0)
+                .unwrap()
+                .with_losses(&vec![0.05; d + 1])
+                .unwrap()
+                .with_traps(&[(d, 1.0)])
+                .unwrap()
+                .transport(&opts())
+                .unwrap();
+            assert!(r.error <= 1e-10, "Q{d}: error {:e}", r.error);
+            assert!((r.efficiency + r.lost - 1.0).abs() <= 1e-10);
+            assert!(r.arrival_time.is_some());
+        }
+    }
+}
+
+/// Pauli propagation (1.64): Clifford circuits of 10³–10⁴ qubits against
+/// Stim and the tableau, and the kicked Ising model of Kim et al. (Nature
+/// 618, 500 (2023)) on the 115-qubit heavy-hex lattice against Aer and
+/// qiskit-addon-obp. The data files are written by
+/// `benchmarks/cross_framework/propagation_data.py`.
+mod pauli_propagation {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    use metatron_qso::propagation::{
+        Layer, PauliOperator, PropagationOptions, PropagationResult, propagate,
+    };
+    use metatron_qso::quantum::Circuit;
+    use metatron_qso::stabilizer::StabilizerState;
+    use serde_json::Value;
+
+    /// splitmix64, as in `propagation_data.py`.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const GATES: [&str; 12] = [
+        "H",
+        "S",
+        "S_DAG",
+        "SQRT_X",
+        "SQRT_X_DAG",
+        "X",
+        "Y",
+        "Z",
+        "CX",
+        "CY",
+        "CZ",
+        "SWAP",
+    ];
+
+    /// The seeded Clifford circuit of `propagation_data.py`, and its first
+    /// gates as `[name, qubits…]`.
+    fn clifford_circuit(n: usize, gates: usize, seed: u64) -> (Circuit, Vec<Vec<String>>) {
+        let mut rng = SplitMix64(seed);
+        let mut c = Circuit::new(n);
+        let mut first = Vec::new();
+        for _ in 0..gates {
+            let kind = rng.below(GATES.len());
+            let a = rng.below(n);
+            let b = if kind >= 8 {
+                Some((a + 1 + rng.below(n - 1)) % n)
+            } else {
+                None
+            };
+            match (GATES[kind], b) {
+                ("H", _) => c.h(a),
+                ("S", _) => c.s(a),
+                ("S_DAG", _) => c.sdg(a),
+                ("SQRT_X", _) => c.sx(a),
+                ("SQRT_X_DAG", _) => c.sxdg(a),
+                ("X", _) => c.x(a),
+                ("Y", _) => c.y(a),
+                ("Z", _) => c.z(a),
+                ("CX", Some(b)) => c.cx(a, b),
+                ("CY", Some(b)) => c.cy(a, b),
+                ("CZ", Some(b)) => c.cz(a, b),
+                ("SWAP", Some(b)) => c.swap(a, b),
+                _ => unreachable!(),
+            };
+            if first.len() < 8 {
+                let mut g = vec![GATES[kind].to_string(), a.to_string()];
+                g.extend(b.map(|b| b.to_string()));
+                first.push(g);
+            }
+        }
+        (c, first)
+    }
+
+    /// The single signed string of a Clifford image.
+    fn single_string(r: &PropagationResult) -> (f64, Vec<(usize, char)>) {
+        let op = r.operator.as_ref().unwrap();
+        assert_eq!(op.len(), 1, "{op}");
+        let (c, factors) = op.terms().next().unwrap();
+        let factors = factors
+            .into_iter()
+            .map(|(q, p)| (q, format!("{p:?}").chars().next().unwrap()))
+            .collect();
+        (c, factors)
+    }
+
+    /// Stim's form `+_XZ…` of a signed string on `n` qubits.
+    fn stim_form(c: f64, factors: &[(usize, char)], n: usize) -> String {
+        let mut s = vec!['_'; n];
+        for &(q, p) in factors {
+            s[q] = p;
+        }
+        let sign = if c > 0.0 { '+' } else { '-' };
+        std::iter::once(sign).chain(s).collect()
+    }
+
+    /// The tableau's form `+X0 Z1`.
+    fn tableau_form(c: f64, factors: &[(usize, char)]) -> String {
+        let body: Vec<String> = factors.iter().map(|(q, p)| format!("{p}{q}")).collect();
+        format!("{}{}", if c > 0.0 { '+' } else { '-' }, body.join(" "))
+    }
+
+    fn z(n: usize, q: usize) -> PauliOperator {
+        PauliOperator::parse(n, &format!("Z{q}")).unwrap()
+    }
+
+    fn exact() -> PropagationOptions {
+        PropagationOptions::default().with_operator(true)
+    }
+
+    #[test]
+    fn clifford_images_match_stim_and_the_tableau() {
+        let data: Value = serde_json::from_str(include_str!("data/stim_before_1000.json")).unwrap();
+        let n = data["n_qubits"].as_u64().unwrap() as usize;
+        let gates = data["gates"].as_u64().unwrap() as usize;
+        let (c, first) = clifford_circuit(n, gates, data["seed"].as_u64().unwrap());
+        let listed: Vec<Vec<String>> = data["first_gates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| {
+                g.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        v => v.to_string(),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(first, listed, "the generator differs from the script's");
+        let tableau = StabilizerState::from_circuit(&c.inverse(), &[]).unwrap();
+        let generators = tableau.stabilizers();
+        let layers = [Layer::gates(c)];
+        let strings = data["strings"].as_array().unwrap();
+        assert_eq!(strings.len(), 20);
+        let mut negative = 0;
+        for s in strings {
+            let q = s["qubit"].as_u64().unwrap() as usize;
+            let r = propagate(&layers, &z(n, q), None, &exact()).unwrap();
+            assert!(r.truncation_bound == 0.0);
+            let (coef, factors) = single_string(&r);
+            assert_eq!(coef.abs(), 1.0);
+            negative += (coef < 0.0) as usize;
+            assert_eq!(
+                stim_form(coef, &factors, n),
+                s["before"].as_str().unwrap(),
+                "Z{q}"
+            );
+            assert_eq!(tableau_form(coef, &factors), generators[q], "Z{q}");
+            assert_eq!(factors.len(), s["weight"].as_u64().unwrap() as usize);
+        }
+        assert!(negative > 0, "signs are exercised");
+
+        // 10⁴ qubits and 10⁴ gates against the tableau (which shares the
+        // gate rules: a consistency check).
+        let n = 10_000;
+        let (c, _) = clifford_circuit(n, 10_000, 1641);
+        let generators = StabilizerState::from_circuit(&c.inverse(), &[])
+            .unwrap()
+            .stabilizers();
+        let layers = [Layer::gates(c)];
+        for k in 0..20 {
+            let q = (523 * k + 17) % n;
+            let r = propagate(&layers, &z(n, q), None, &exact()).unwrap();
+            let (coef, factors) = single_string(&r);
+            assert_eq!(tableau_form(coef, &factors), generators[q], "Z{q}");
+        }
+    }
+
+    /// The heavy-hex lattice: qubits, central qubit and the three colour
+    /// classes of edges.
+    fn heavy_hex() -> (usize, usize, Vec<Vec<(usize, usize)>>) {
+        let data: Value = serde_json::from_str(include_str!("data/heavy_hex_7.json")).unwrap();
+        let colours: Vec<Vec<(usize, usize)>> = data["colours"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|class| {
+                class
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| {
+                        (
+                            e[0].as_u64().unwrap() as usize,
+                            e[1].as_u64().unwrap() as usize,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let n = data["n_qubits"].as_u64().unwrap() as usize;
+        assert_eq!(n, 115);
+        assert_eq!(colours.iter().map(Vec::len).sum::<usize>(), 132);
+        (n, data["central_qubit"].as_u64().unwrap() as usize, colours)
+    }
+
+    /// `steps` kicked-Ising steps: `RX(θ_h)` on every qubit, then
+    /// `RZZ(−π/2)` on the edges of colour 0, 1 and 2, each followed by a
+    /// Pauli–Lindblad layer of `rates[k]` for every factor of `factors`.
+    fn kicked_ising(
+        n: usize,
+        colours: &[Vec<(usize, usize)>],
+        steps: usize,
+        theta: f64,
+        rates: Option<&[PauliOperator]>,
+        factors: &[f64],
+    ) -> Vec<Layer> {
+        let mut layers = Vec::new();
+        let mut c = Circuit::new(n);
+        for _ in 0..steps {
+            for q in 0..n {
+                c.rx(q, theta);
+            }
+            for (k, class) in colours.iter().enumerate() {
+                for &(a, b) in class {
+                    c.rzz(a, b, -FRAC_PI_2);
+                }
+                if let Some(rates) = rates {
+                    layers.push(Layer::gates(std::mem::replace(&mut c, Circuit::new(n))));
+                    for &alpha in factors {
+                        layers.push(Layer::pauli_lindblad(rates[k].clone(), alpha));
+                    }
+                }
+            }
+        }
+        if !c.instructions().is_empty() {
+            layers.push(Layer::gates(c));
+        }
+        layers
+    }
+
+    #[test]
+    fn kicked_ising_at_clifford_points_is_one_string() {
+        let (n, centre, colours) = heavy_hex();
+        // Weights of the image of Z57 at θ_h = π/2 (Stim, 1–20 steps).
+        let weights = [
+            1, 3, 5, 9, 13, 19, 23, 27, 33, 34, 41, 58, 70, 70, 76, 86, 81, 78, 77, 84,
+        ];
+        for steps in 1..=20 {
+            let layers = kicked_ising(n, &colours, steps, 0.0, None, &[]);
+            let r = propagate(&layers, &z(n, centre), None, &exact()).unwrap();
+            assert_eq!((r.value, r.terms), (1.0, 1), "θ = 0, {steps} steps");
+            let layers = kicked_ising(n, &colours, steps, FRAC_PI_2, None, &[]);
+            let r = propagate(&layers, &z(n, centre), None, &exact()).unwrap();
+            assert_eq!(r.terms, 1, "θ = π/2, {steps} steps");
+            assert_eq!(r.value, 0.0);
+            assert!(r.truncation_bound < 1e-13, "{}", r.truncation_bound);
+            let op = r.operator.unwrap();
+            assert_eq!(op.max_weight(), weights[steps - 1], "{steps} steps");
+            let (c, _) = op.terms().next().unwrap();
+            if steps <= 10 {
+                let sign = if steps <= 5 { 1.0 } else { -1.0 };
+                assert_eq!(c, sign, "{steps} steps");
+            } else {
+                assert_eq!(c.abs(), 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn kicked_ising_light_cone_matches_aer() {
+        let (n, centre, colours) = heavy_hex();
+        // ⟨Z57⟩ by Aer's state vector on the light cone (steps 1–5).
+        let aer: [(f64, [f64; 5]); 3] = [
+            (
+                0.3,
+                [
+                    0.9553364891256059,
+                    0.9923730881452545,
+                    0.9552809174079654,
+                    0.9730705099376793,
+                    0.9561991039857797,
+                ],
+            ),
+            (
+                FRAC_PI_4,
+                [
+                    0.7071067811865475,
+                    0.75,
+                    0.6629126073623881,
+                    0.4628906249999995,
+                    0.47234681193213773,
+                ],
+            ),
+            (
+                1.0,
+                [
+                    0.5403023058681398,
+                    0.49863203433438036,
+                    0.40448660331367436,
+                    0.17588249235816558,
+                    0.1515659742586892,
+                ],
+            ),
+        ];
+        for (theta, values) in aer {
+            for (s, &expected) in values.iter().enumerate() {
+                let steps = s + 1;
+                let layers = kicked_ising(n, &colours, steps, theta, None, &[]);
+                let r = propagate(&layers, &z(n, centre), None, &PropagationOptions::default())
+                    .unwrap();
+                assert!(
+                    (r.value - expected).abs() <= 1e-10,
+                    "θ = {theta}, {steps} steps: {} vs Aer {expected}",
+                    r.value
+                );
+                assert!(r.truncation_bound <= 1e-12, "{}", r.truncation_bound);
+                // At θ = π/4 (cos = sin) 488 strings of the fifth step
+                // vanish (checked in exact arithmetic over Q(√2)); in
+                // floating point most leave rounding residues, which the
+                // cancellation rule removes (an independent propagator
+                // without the rule keeps 134 740 strings).
+                let five = if theta == FRAC_PI_4 { 134_256 } else { 134_744 };
+                assert_eq!(
+                    r.terms,
+                    [2, 10, 70, 1620, five][s],
+                    "θ = {theta}, {steps} steps"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_kicked_ising_stays_within_its_bound() {
+        let (n, centre, colours) = heavy_hex();
+        for (steps, aer) in [(6, 0.9512884369194023), (7, 0.9559990282385086)] {
+            let layers = kicked_ising(n, &colours, steps, 0.3, None, &[]);
+            for tau in [1e-3, 1e-4] {
+                let o = PropagationOptions::default().with_min_coefficient(tau);
+                let r = propagate(&layers, &z(n, centre), None, &o).unwrap();
+                let err = (r.value - aer).abs();
+                assert!(
+                    err <= r.truncation_bound && r.truncation_bound < 1.0,
+                    "{steps} steps, τ = {tau}: error {err:e}, bound {:e}",
+                    r.truncation_bound
+                );
+                assert!(r.dropped_terms > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn noisy_kicked_ising_matches_obp() {
+        let (n, centre, colours) = heavy_hex();
+        // Uniform model after the ZZ layer of colour k: 10⁻³ (X + Y + Z) on
+        // every qubit, 2·10⁻⁴ XX + 5·10⁻⁴ ZZ on the edges of colour k.
+        let rates: Vec<PauliOperator> = colours
+            .iter()
+            .map(|class| {
+                let mut terms: Vec<String> = (0..n)
+                    .flat_map(|q| ["X", "Y", "Z"].map(|p| format!("0.001 {p}{q}")))
+                    .collect();
+                for &(a, b) in class {
+                    terms.push(format!("0.0002 X{a} X{b}"));
+                    terms.push(format!("0.0005 Z{a} Z{b}"));
+                }
+                PauliOperator::parse(n, &terms.join(" + ")).unwrap()
+            })
+            .collect();
+        // Values of qiskit-addon-obp's PauliLindbladErrorInstruction (and of
+        // an independent propagator, ≤ 1.5·10⁻¹⁵ apart).
+        let cases: [(f64, usize, [f64; 4]); 2] = [
+            (
+                1.0,
+                3,
+                [
+                    0.4044866033136744,
+                    0.3825995702888403,
+                    0.362017758764708,
+                    0.4277696033925958,
+                ],
+            ),
+            (
+                FRAC_PI_4,
+                4,
+                [
+                    0.462890625,
+                    0.43270212250594453,
+                    0.4047109921033301,
+                    0.4954744858665631,
+                ],
+            ),
+        ];
+        for (theta, steps, values) in cases {
+            let run = |factors: &[f64]| {
+                let layers = kicked_ising(n, &colours, steps, theta, Some(&rates), factors);
+                propagate(&layers, &z(n, centre), None, &PropagationOptions::default()).unwrap()
+            };
+            for (alpha, expected) in [0.0, 1.0, 2.0, -1.0].into_iter().zip(values) {
+                let r = run(&[alpha]);
+                assert!(
+                    (r.value - expected).abs() <= 1e-13,
+                    "θ = {theta}, α = {alpha}: {} vs {expected}",
+                    r.value
+                );
+                assert!(r.truncation_bound <= 1e-12);
+            }
+            let r = run(&[1.0, -1.0]);
+            assert!((r.value - values[0]).abs() <= 1e-13, "{}", r.value);
+        }
+    }
+}
+
+/// The rotated surface code at code capacity with heralded erasures of
+/// probability ½ on every data qubit, decoded with its heralds, fails with
+/// probability exactly ¼ at every odd distance: a quarter turn maps the
+/// code onto itself with X and Z exchanged and, by the cleaning lemma, an
+/// erased set supports the X logical exactly when its complement does not
+/// support the Z logical; a decoder that knows the erased set fails on
+/// half of the sets that support it and on no other. Sampled at d = 7.
+#[test]
+fn surface_code_with_heralded_erasures_at_one_half_fails_a_quarter() {
+    use metatron_qso::qec::{
+        ConditionedDecoder, DetectorCircuit, HeraldedMethod, heralded_error_model, sample_detectors,
+    };
+    let d: i64 = 7;
+    let n = (d * d) as usize;
+    // Z checks as `build_surface` lays them out.
+    let mut z_checks: Vec<u64> = Vec::new();
+    for i in -1..d {
+        for j in -1..d {
+            let is_x = (i + j).rem_euclid(2) == 0;
+            let interior = (0..d - 1).contains(&i) && (0..d - 1).contains(&j);
+            let left_right = (j == -1 || j == d - 1) && (0..d - 1).contains(&i) && !is_x;
+            if !is_x && (interior || left_right) {
+                let mut m = 0u64;
+                for (dr, dc) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    let (r, c) = (i + dr, j + dc);
+                    if (0..d).contains(&r) && (0..d).contains(&c) {
+                        m |= 1 << (r * d + c);
+                    }
+                }
+                z_checks.push(m);
+            }
+        }
+    }
+    let z_logical: u64 = (0..d).fold(0, |m, c| m | 1 << c);
+    let mut circuit = DetectorCircuit::new(n).unwrap();
+    let data: Vec<usize> = (0..n).collect();
+    for r in circuit.heralded_erase(0.5, &data).unwrap() {
+        circuit.detector(&[r]).unwrap();
+    }
+    let m: Vec<usize> = data
+        .iter()
+        .map(|&q| circuit.measure(q, 0.0).unwrap())
+        .collect();
+    for &check in &z_checks {
+        let records: Vec<usize> = (0..n)
+            .filter(|&q| check >> q & 1 == 1)
+            .map(|q| m[q])
+            .collect();
+        circuit.detector(&records).unwrap();
+    }
+    circuit
+        .observable(0, &(0..d as usize).map(|c| m[c]).collect::<Vec<_>>())
+        .unwrap();
+    // Whether an erased set supports X_L: Z_L restricted to it is not a sum
+    // of the Z checks restricted to it.
+    let supports = |set: u64| {
+        let mut basis: Vec<u64> = Vec::new();
+        let reduce = |basis: &[u64], mut x: u64| {
+            for &b in basis {
+                x = x.min(x ^ b);
+            }
+            x
+        };
+        for &c in &z_checks {
+            let x = reduce(&basis, c & set);
+            if x != 0 {
+                basis.push(x);
+                basis.sort_unstable_by(|a, b| b.cmp(a));
+            }
+        }
+        reduce(&basis, z_logical & set) != 0
+    };
+    let model = heralded_error_model(&circuit, true).unwrap();
+    assert_eq!(model.herald_detectors().len(), n);
+    let shots = 20_000;
+    let samples = sample_detectors(&circuit, shots, 166).unwrap();
+    for method in [HeraldedMethod::UnionFind, HeraldedMethod::Matching] {
+        let mut decoder = ConditionedDecoder::new(&model, method).unwrap();
+        let (mut failures, mut supporting, mut failing_supporting) = (0usize, 0usize, 0usize);
+        for (s, fired) in samples.fired_by_shot().into_iter().enumerate() {
+            let (heralds, ordinary): (Vec<usize>, Vec<usize>) =
+                fired.iter().copied().partition(|&k| k < n);
+            let set = heralds.iter().fold(0u64, |m, &q| m | 1 << q);
+            let predicted = if method == HeraldedMethod::Matching {
+                let (p, weight) = decoder.decode_with_weight(&ordinary, &heralds).unwrap();
+                assert_eq!(weight, 0.0);
+                p
+            } else {
+                decoder.decode_heralded(&ordinary, &heralds).unwrap()
+            };
+            let fail = predicted != samples.observable_flips(s);
+            failures += fail as usize;
+            if supports(set) {
+                supporting += 1;
+                failing_supporting += fail as usize;
+            } else {
+                assert!(
+                    !fail,
+                    "{method:?}: shot {s} failed on a set without a logical"
+                );
+            }
+        }
+        let z = |count: usize, total: usize, p: f64| {
+            (count as f64 / total as f64 - p).abs() / (p * (1.0 - p) / total as f64).sqrt()
+        };
+        assert!(z(failures, shots, 0.25) <= 5.0, "{method:?}: {failures}");
+        assert!(z(failing_supporting, supporting, 0.5) <= 5.0, "{method:?}");
+    }
+}

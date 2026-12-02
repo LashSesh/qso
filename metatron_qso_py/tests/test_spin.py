@@ -817,6 +817,8 @@ def test_grape_reaches_the_unitary_bound_and_profiles_bindings():
     assert grad.shape == (4,)
     r = x.optimize_profile(p, fields, max_iterations=5)
     assert r["controls"].shape == (4,) and r["transfer"] >= value - 1e-18
+    error, nodes = x.profile_relaxation_error(p)
+    assert 0.0 < error < 1e-10 and nodes >= 5
 
 
 def _superop(h):
@@ -1001,7 +1003,8 @@ def test_grape_beyond_six_relaxing_spins():
     after = sys.evolve(rho0, sys.control_events(c, r["controls"]))
     assert np.trace(after @ target).real == pytest.approx(r["transfer"], rel=1e-9, abs=0)
     # Without relaxation the controls stay in Hilbert space; field profiles
-    # with relaxation within six spins.
+    # with relaxation go on sparse blocks too (1.51), the relaxation
+    # interpolated over the range.
     plain = q.SpinSystem(9.4)
     plain.add_spin("1H", 0.0)
     plain.add_spin("13C", 0.0)
@@ -1009,8 +1012,12 @@ def test_grape_beyond_six_relaxing_spins():
     rf = spin.Control.rf(["1H", "13C"], 1e-3, 4, plain.thermal_state(), plain.spin_operator(1, "z"))
     assert plain.control_cost(rf, 1000.0)["method"] == "hilbert"
     f = spin.Control.field(9.0, 9.4, 1e-3, 2, rho0, target)
-    with pytest.raises(ValueError, match="Liouville"):
-        sys.control_cost(f, 9.4)
+    cost = sys.control_cost(f, 9.4)
+    assert cost["method"] == "sparse" and cost["coefficients"] == 16385
+    error, nodes = sys.field_relaxation_error(f)
+    assert error <= spin.FIELD_TOLERANCE and nodes in (5, 9, 17, 33)
+    with pytest.raises(ValueError, match="does not relax"):
+        plain.field_relaxation_error(spin.Control.field(9.0, 9.4, 1e-3, 2, plain.thermal_state(), plain.spin_operator(1, "z")))
 
 
 def test_grape_keeps_its_digits_at_low_polarisation():
@@ -1071,3 +1078,234 @@ def test_grape_keeps_its_digits_at_low_polarisation():
         after = np.asarray(sys.evolve(rho0, sys.control_events(c, u)))
         replay = np.trace(target @ after).real
         assert replay == pytest.approx(value, rel=1e-10 if field > 1 else 1e-6, abs=0), field
+
+
+def test_anisotropic_diffusion_matches_rotational_brownian_motion():
+    # A body-fixed bond under rotational diffusion D = diag(1.0, 1.7, 3.1)
+    # x 10^7 s^-1, simulated by small random rotations about the body axes
+    # (variance 2 D_i dt each): <P2(u . R(t) u)> against C(t).
+    d = np.array([1.0e7, 1.7e7, 3.1e7])
+    u = np.array([math.sin(0.7) * math.cos(0.4), math.sin(0.7) * math.sin(0.4), math.cos(0.7)])
+    sys = q.SpinSystem(14.1)
+    sys.add_spin("15N", 120.0)
+    sys.add_spin("1H", 8.0)
+    sys.set_position(0, [0.0, 0.0, 0.0])
+    sys.set_position(1, list(1.02 * u))
+    sys = sys.with_diffusion(np.diag(d))
+    rng = np.random.default_rng(7)
+    n, dt, steps = 6000, 2e-10, 150
+    rot = np.tile(np.eye(3), (n, 1, 1))
+    checkpoints = {30: None, 75: None, 150: None}
+    for step in range(1, steps + 1):
+        xi = rng.normal(size=(n, 3)) * np.sqrt(2 * d * dt)
+        angle = np.linalg.norm(xi, axis=1)
+        axis = xi / angle[:, None]
+        k = np.zeros((n, 3, 3))
+        k[:, 0, 1], k[:, 0, 2], k[:, 1, 2] = -axis[:, 2], axis[:, 1], -axis[:, 0]
+        k -= k.transpose(0, 2, 1)
+        s, c = np.sin(angle)[:, None, None], np.cos(angle)[:, None, None]
+        step_rot = np.eye(3) + s * k + (1 - c) * (k @ k)
+        rot = rot @ step_rot  # increments about the body axes
+        if step in checkpoints:
+            cos = np.einsum("i,nij,j->n", u, rot, u)
+            p2 = (3 * cos**2 - 1) / 2
+            checkpoints[step] = (p2.mean(), p2.std() / math.sqrt(n))
+    for step, (mean, err) in checkpoints.items():
+        want = sys.correlation_function((0, 1), (0, 1), step * dt)
+        assert abs(mean - want) < 4 * err + 2e-3, (step, mean, want, err)
+
+
+def test_model_free_bindings():
+    m = spin.ModelFree.lipari_szabo(0.85, 5e-11)
+    assert m.order_parameter == pytest.approx(0.85)
+    assert m.parameters == pytest.approx((0.85, 5e-11, 1.0, 5e-11))
+    assert m.correlation(0.0) == pytest.approx(1.0)
+    ext = spin.ModelFree.extended(0.9, 2e-11, 0.8, 1.5e-9)
+    assert ext.order_parameter == pytest.approx(0.72)
+    with pytest.raises(ValueError):
+        spin.ModelFree.lipari_szabo(1.5, 1e-11)
+    sys = q.SpinSystem(18.8)
+    sys.add_spin("15N", 120.0)
+    sys.add_spin("1H", 8.3)
+    sys.set_position(0, [0.0, 0.0, 0.0])
+    sys.set_position(1, [0.0, 0.0, 1.02])
+    sys.set_csa(0, spin.axial_csa(-160.0, [0.0, 0.0, 1.0]))
+    with pytest.raises(ValueError):
+        sys.spectral_density((0, 1), (0, 1), 0.0)
+    tau_c = 8e-9
+    sys = sys.with_correlation_time(tau_c)
+    sys.set_internal_motion([(1, 0), 0], m)
+    assert sys.internal_motion((0, 1)).parameters == m.parameters
+    assert sys.internal_motion(1) is None
+    # Lipari-Szabo for isotropic tumbling, the normalised density.
+    te = 1 / (1 / tau_c + 1 / 5e-11)
+    for w in (0.0, 5e8, 3e9):
+        want = 0.85 * tau_c / (1 + (w * tau_c) ** 2) + 0.15 * te / (1 + (w * te) ** 2)
+        assert sys.spectral_density((0, 1), 0, w) == pytest.approx(want, rel=1e-12)
+    axial = spin.axial_diffusion(3e7, 1.5e7, [0.0, 0.0, 1.0])
+    assert np.allclose(axial, np.diag([1.5e7, 1.5e7, 3e7]))
+    moving = sys.with_diffusion(axial)
+    assert moving.correlation_time is None and np.allclose(moving.diffusion, axial)
+    # Along the symmetry axis Woessner's first term alone: 1/(6 D_perp).
+    rigid = moving.with_diffusion(axial)
+    rigid.set_internal_motion([(0, 1), 0], None)
+    assert rigid.spectral_density((0, 1), (0, 1), 0.0) == pytest.approx(1 / 9e7, rel=1e-12)
+    back = q.SpinSystem.from_json(moving.to_json())
+    assert np.allclose(back.diffusion, axial)
+    with pytest.raises(ValueError):
+        sys.with_diffusion(np.diag([1e7, -1e7, 1e7]))
+    with pytest.raises(ValueError):
+        sys.set_internal_motion([(0, 7)], m)
+
+
+def test_interaction_arguments_are_unambiguous():
+    sys = q.SpinSystem(14.1)
+    sys.add_spin("15N", 120.0)
+    sys.add_spin("1H", 8.0)
+    m = spin.ModelFree.lipari_szabo(0.8, 5e-11)
+    # A bare pair would read as two shieldings: refused, a list is required.
+    with pytest.raises(ValueError):
+        sys.set_internal_motion((0, 1), m)
+    sys.set_internal_motion([[0, 1]], m)
+    assert sys.internal_motion((1, 0)).parameters == m.parameters
+    assert sys.internal_motion(0) is None
+    for bad in ([True], [(0, False)], [(0, 1, 2)], [-1]):
+        with pytest.raises(ValueError):
+            sys.set_internal_motion(bad, m)
+
+
+def test_reactions_match_a_monte_carlo_of_reaction_events():
+    # PASADENA as it runs: A + H2 -> P with parahydrogen depleted (second
+    # order), the product two protons with J, T1 and T2, formed in the
+    # singlet. Each molecule formed at s evolves alone from the singlet
+    # for T - s; the average of 600 molecules, times the amount formed,
+    # against the unnormalised state of Reactions.
+    product = q.SpinSystem(9.4)
+    a = product.add_spin("1H", 1.2)
+    b = product.add_spin("1H", 2.9)
+    product.couple(a, b, 7.2)
+    product.set_relaxation(a, 1.1, 0.4)
+    product.set_relaxation(b, 0.9, 0.3)
+    r = spin.Reactions()
+    p = r.add_site(product, 0.0)
+    r.add_species("A", 1.0)
+    r.add_species("H2", 0.7)
+    r.add_reaction(["A", "H2"], [p], 4.0, parahydrogen=(0, 1))
+    total = 0.8
+    got = r.evolve([np.zeros((4, 4))], [spin.delay(total)])[0]
+    formed = r.amounts(total)[0]
+    assert abs(np.trace(got).real - formed) < 1e-10
+    # Formation times by inverse sampling of the formed amount.
+    grid = np.linspace(0.0, total, 801)
+    curve = np.array([r.amounts(t)[0] for t in grid])
+    rng = np.random.default_rng(3)
+    times = np.interp(rng.uniform(0.0, formed, 600), curve, grid)
+    singlet = product.parahydrogen_state(a, b, 1.0)
+    samples = np.array([product.evolve(singlet, [spin.delay(total - s)]) for s in times])
+    mean = samples.mean(axis=0) * formed
+    err = samples.std(axis=0) / math.sqrt(len(times)) * formed
+    assert np.all(np.abs(mean - got) < 4 * err + 1e-3), np.max(np.abs(mean - got) / (err + 1e-9))
+    # The two-spin order <4 Iz Sz> closely.
+    zz = 4 * product.spin_operator(a, "z") @ product.spin_operator(b, "z")
+    z_got = np.trace(got @ zz).real
+    z_mc = np.array([np.trace(m @ zz).real for m in samples])
+    assert abs(z_mc.mean() * formed - z_got) < 4 * z_mc.std() / math.sqrt(len(times)) * formed
+
+
+def test_reactions_bindings():
+    r = spin.Reactions()
+    sys = q.SpinSystem(14.1)
+    sys.add_spin("1H", 2.0)
+    s = r.add_site(sys, 1.0)
+    r.add_species("B", 0.0)
+    with pytest.raises(ValueError):
+        r.add_species("B", 1.0)
+    r.add_reaction([s], ["B"], 2.0)
+    assert r.species == ["B"]
+    assert r.amounts(0.5) == pytest.approx([math.exp(-1.0), 1 - math.exp(-1.0)], rel=1e-10)
+    with pytest.raises(ValueError):
+        r.add_reaction(["C"], [s], 1.0)
+    with pytest.raises(ValueError):
+        r.add_reaction([True], [s], 1.0)
+    back = spin.Reactions.from_json(r.to_json())
+    assert back.species == ["B"] and len(back.sites) == 1
+    start = r.thermal_state()
+    out = r.evolve(start, [spin.delay(0.5)])
+    assert np.trace(out[0]).real == pytest.approx(math.exp(-1.0), rel=1e-10)
+    # In two pieces.
+    half = r.evolve(start, [spin.delay(0.2)])
+    rest = r.advanced(0.2).evolve(half, [spin.delay(0.3)])
+    assert np.allclose(rest[0], out[0], atol=1e-11)
+
+
+def test_reactions_of_two_spin_carrying_reactants():
+    # A + H2 -> C with H2 a site held in parahydrogen (no relaxation, its
+    # protons equivalent) equals H2 as a species and fresh parahydrogen.
+    a_sys = q.SpinSystem(1.0)
+    a_sys.add_spin("1H", 0.5)
+    a_sys.set_relaxation(0, 3.0, 1.0)
+    h2 = q.SpinSystem(1.0)
+    h2.add_spin("1H", 0.2)
+    h2.add_spin("1H", 0.2)
+    h2.couple(0, 1, 5.0)
+    c_sys = q.SpinSystem(1.0)
+    for shift in (0.6, 0.1, 0.4):
+        i = c_sys.add_spin("1H", shift)
+        c_sys.set_relaxation(i, 2.0, 0.7)
+    c_sys.couple(0, 1, 7.0)
+    c_sys.couple(0, 2, 3.0)
+    rho_a = np.eye(2) / 2 + 0.3 * a_sys.spin_operator(0, "x")
+    para = h2.parahydrogen_state(0, 1, 0.9)
+
+    routed = spin.Reactions()
+    ia = routed.add_site(a_sys, 1.0)
+    ih = routed.add_site(h2, 0.8)
+    ic = routed.add_site(c_sys, 0.0)
+    routes = [(0, 0, [(0, 0)]), (1, 0, [(0, 1), (1, 2)])]
+    routed.add_reaction([ia, ih], [ic], 2.5, routes=routes)
+    assert routed.routes(0) == routes
+    with pytest.raises(ValueError):
+        routed.routes(1)
+    got = routed.evolve([rho_a, 0.8 * para, np.zeros((8, 8))], [spin.delay(0.4)])
+
+    fixed = spin.Reactions()
+    ja = fixed.add_site(a_sys, 1.0)
+    jc = fixed.add_site(c_sys, 0.0)
+    fixed.add_species("H2", 0.8)
+    fixed.add_reaction([ja, "H2"], [jc], 2.5, carried=[(0, 0)], parahydrogen=(1, 2), fraction=0.9)
+    want = fixed.evolve([rho_a, np.zeros((8, 8))], [spin.delay(0.4)])
+    assert np.allclose(got[0], want[0], atol=1e-11)
+    assert np.allclose(got[2], want[1], atol=1e-11)
+    left = routed.amounts(0.4)[1]
+    assert np.allclose(got[1], left * para, atol=1e-12)
+    back = spin.Reactions.from_json(routed.to_json())
+    assert back.routes(0) == routes
+    # Routes and carried spins together are refused, and so are routes
+    # from a species.
+    with pytest.raises(ValueError):
+        routed.add_reaction([ia, ih], [ic], 1.0, carried=[(0, 0)], routes=routes)
+    with pytest.raises(ValueError):
+        fixed.add_reaction([ja, "H2"], [jc], 1.0, routes=[(1, 0, [(0, 1)])])
+
+    # C -> A + B without evolution: each product takes its partial trace.
+    one = q.SpinSystem(1.0)
+    one.add_spin("1H", 0.0)
+    two = q.SpinSystem(1.0)
+    two.add_spin("1H", 0.0)
+    two.add_spin("1H", 0.0)
+    r = spin.Reactions()
+    x = r.add_site(one, 0.0)
+    y = r.add_site(one, 0.0)
+    z = r.add_site(two, 1.0)
+    r.add_reaction([z], [x, y], 2.0, routes=[(0, 0, [(0, 0)]), (0, 1, [(1, 0)])])
+    sx = two.spin_operator(0, "x")
+    sz = two.spin_operator(1, "z")
+    rho = np.eye(4) / 4 + 0.2 * sx + 0.3 * sz
+    out = r.evolve([np.zeros((2, 2)), np.zeros((2, 2)), rho], [spin.delay(0.5)])
+    formed = 1 - math.exp(-1.0)
+    ox = one.spin_operator(0, "x")
+    oz = one.spin_operator(0, "z")
+    # <I_x> of the first spin is 0.2 * Tr(sx sx) = 0.2 in C, and so in A.
+    assert np.trace(out[0] @ ox).real == pytest.approx(formed * 0.2, rel=1e-9)
+    assert np.trace(out[1] @ oz).real == pytest.approx(formed * 0.3, rel=1e-9)
+    assert abs(np.trace(out[0] @ oz)) < 1e-12 and abs(np.trace(out[1] @ ox)) < 1e-12

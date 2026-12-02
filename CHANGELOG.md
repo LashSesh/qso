@@ -6,6 +6,475 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Erasures with heralds, and decoders that use them** (1.66, `qec`:
+  `ExtendedOp`, `CircuitStep`, `Steps`, `DetectorCircuit::steps`,
+  `n_steps`, `heralded_erase`, `heralded_pauli_channel_1`,
+  `RepeatedCircuit::heralded_error_model`, the module `herald` with
+  `HeraldedErrorModel` (with `is_decomposed`), `heralded_error_model`,
+  `ConditionedDecoder` (with `for_circuit` and `for_repeated`, which build
+  the model each method needs; BP+OSD refuses a decomposed model) and
+  `HeraldedMethod`, the trait `HeraldedDecoder`, `ErasureNoise`,
+  `repetition_code_memory_erasure`, `surface_code_memory_erasure`,
+  `css_code_memory_erasure` and their `_repeated` forms; Python
+  `DetectorCircuit.heralded_erase`, `heralded_pauli_channel_1`,
+  `heralded_error_model`, `RepeatedCircuit.heralded_error_model`,
+  `ErasureNoise`, `HeraldedErrorModel`, `ConditionedDecoder`, and
+  `ErasureNoise` accepted as `noise` by the memory experiments; `qso qec
+  --erasure-share`, with `erasure_share` and `herald_detectors` in the
+  JSON rows): Stim's `HERALDED_ERASE` and `HERALDED_PAULI_CHANNEL_1` in
+  detector and repeated circuits, as operations of the new
+  non-exhaustive `ExtendedOp` beside `QecOp` and `Noise` (which are
+  unchanged), sampled with the herald and the Pauli drawn together, read
+  and written in Stim's format. The pass backwards of 1.61 converts them
+  by Stim's approximate rule (outcomes of equal effect summed, folded in
+  `REPEAT` blocks), equal to Stim 1.16's
+  `detector_error_model(approximate_disjoint_errors=True)` term by term
+  on erasure memory experiments, 60 random circuits and a repeated
+  circuit (3.6·10⁻¹⁶ relative), decomposed part by part. A detector that
+  reads only a herald, its only reader, is a herald detector:
+  `heralded_error_model` splits off its probability and its channel's X
+  and Z parts given that it fired (½ each for an erasure), and
+  `ConditionedDecoder` merges the fired heralds' parts into each shot's
+  model: union-find joins erased edges before it grows (Delfosse and
+  Nickerson), sparse matching sets and restores the shot's edge weights,
+  BP+OSD sets its priors; a part more likely than not (a Pauli channel's
+  X part (pX + pY)/t can be) is applied first and the rest decoded with
+  1 − p, as PyMatching does with negative weights, and a channel whose X
+  and Z have the same effect gives one part at (pX + pZ)/t.
+  `logical_error_rate_decoding` and `logical_error_rate_repeated_decoding`
+  count failures on the same shots with a decoder already built (such
+  as a `ConditionedDecoder` with options of its own), and
+  `DetectorCircuit::has_extended` and `RepeatedCircuit::has_extended`
+  say whether a circuit holds such operations. The decoders reach the closed forms exactly (a
+  repetition code fails with `p^d/2`; the rotated surface code at
+  code capacity with erasures of probability ½ fails with exactly ¼, all
+  3⁹ cases at d = 3), fail under pure erasure only on shots whose erased
+  set supports a logical operator and on half of those, and give
+  PyMatching 2.4's correction weights (rebuilt per shot) and ldpc 2.4.1's
+  OSD-0 corrections (`update_channel_probs`) shot by shot. Erasure-biased
+  memory experiments erase each qubit of a noisy operation with the share
+  `e·p` of its probability (a herald detector per erasure, declared with
+  its round) and leave `(1 − e)·p` to `CircuitNoise`; at share 0 they
+  equal the plain experiments. Behaviour notes: `n_measurements` counts
+  heralds, as Stim does; `DecoderChoice::build_for`,
+  `logical_error_rate_using` and `logical_error_rate` route circuits with
+  herald detectors to `ConditionedDecoder` (union-find, matching,
+  BP+OSD) and refuse them for correlated matching and windows;
+  `explain_errors`, `splitting_failure_rate`, `enumerated_failure_rate`,
+  `leading_failures` and `qso qec --circuit-distance` refuse heralded
+  operations, as they read the model's errors as independent. Leakage is
+  not modelled.
+
+- **Radical pairs: spin-selective recombination, field effects and
+  CIDNP** (1.65, `spin`: `RadicalPair`, `PairSolution`, `PairYields`,
+  `Birth`, `Recombination`, `Product`, `FREE_ELECTRON_G`,
+  `Isotope::N14`, `Isotope::Electron`, `SpinSystem::add_electron`,
+  `SpinSystem::hyperfine`, `SpinSystem::exchange_coupling`,
+  `Reactions::add_source`, `Reactions::sources`; Python `RadicalPair`,
+  `PairSolution`, `spin.FREE_ELECTRON_G`, `SpinSystem.add_electron`,
+  `hyperfine`, `exchange_coupling`, `Reactions.add_source`, `sources`;
+  `qso radical-pair`; the input `examples/spins/flavin_tryptophan.json`):
+  electrons as a new kind of spin (`"e"`, g-values as shifts from the
+  free electron's, hyperfine couplings and exchange in mT, `T₁` and `T₂`)
+  and ¹⁴N as a spin-1 nucleus (`"14N"`), in both frames; `Isotope::ALL`
+  keeps its six nuclei. A pair of two radicals and their nuclei (up to
+  2048 dimensions: two electrons, ¹⁴N and seven protons take 1536) is
+  born in S, T₀, T₊, T₋, the triplet mixture, uncorrelated or any state,
+  recombines from the singlet and the triplet by Haberkorn's term or that
+  of Jones, Maeda and Hore and escapes; `solve` gives the singlet,
+  triplet and escape yields, the CIDNP of every nucleus in each product
+  and `X = ∫ρ dt`, `field_effect` the yields against the field (MARY
+  curves), `evolve` the pair as it reacts. With Haberkorn's term and no
+  relaxation each block of conserved labels is one Sylvester equation
+  `H_eff X − X H_eff† = −iρ(0)` (the solver of 1.63), otherwise GMRES
+  preconditioned by those solves; starts that never decay are refused.
+  The products' nuclear states go to other spin systems by the routes of
+  1.59 (`product_on`), and `Reactions::add_source` forms a site at a
+  constant rate in such a state. Equal to the closed forms of the
+  exponential model to 10⁻¹³ (Δg at high field, one ¹H or ¹⁴N at zero
+  field, every nuclear state at high field), to Liouville-space solves to
+  10⁻¹³ (GMRES 10⁻¹²), with Kaptein's signs and CIDNP that cancels
+  nucleus by nucleus in the rotating frame; RadicalPy 1.0.9 joins the cross-validation
+  (`HilbertSimulation`, `LiouvilleSimulation`, `experiments.mary`,
+  `experiments.cidnp`, to 1.2·10⁻¹² and below), with QuTiP's `mesolve`
+  under electron relaxation (1.5·10⁻¹³). Electrons are refused in
+  `Exchange` and `Reactions` sites and with Redfield relaxation.
+
+- **Expectation values of large noisy circuits by Pauli propagation**
+  (1.64, `propagation`: `propagate`, `PauliOperator`, `Layer`,
+  `PropagationOptions`, `PropagationResult`, `device_layers`,
+  `device_from_json`, `program_circuit`, `MAX_PROPAGATION_QUBITS`, `MAX_PROPAGATION_TERMS`,
+  `DEFAULT_MAX_TERMS`, `MAX_TRANSFER_QUBITS`; Python `propagate`;
+  `qso propagate`; the example `pauli_propagation`): `⟨O⟩` of circuits on
+  up to 16 384 qubits in the Heisenberg picture, the observable held as
+  Pauli strings on its light cone (two masks of `⌈m/64⌉` words) with real
+  coefficients, read in `|0…0⟩`, a basis state or any product state of
+  Bloch vectors. Clifford gates map strings by the tableau's rules
+  (shared with `StabilizerState`), rotations split anticommuting strings,
+  other gates on up to four qubits and the adjoints of channels act by
+  transfer matrices; sparse Pauli–Lindblad layers multiply strings by
+  `exp(−2G Σλ_k)` at any factor `G` (amplified for PEA, `−1` for the value
+  PEC converges to); device models compile to gates and channels, with up
+  to 16 384 per-qubit entries on this path only (slow noise refused,
+  readout not applied). Levels of bijections rewrite the table in place,
+  other levels split and merge strings in 64 shards; results are
+  bit-identical on any number of threads. Strings are dropped by
+  coefficient and weight, and `truncation_bound` bounds the error
+  rigorously (dropped, snapped and cancelled magnitudes times the
+  overhead of inverted layers on the light cone). Equal to state vectors
+  and density matrices to 10⁻¹² on random circuits and channels, to
+  Stim's `PauliString.before` on Clifford circuits of 10³ and 10⁴ qubits,
+  and on the 115-qubit kicked-Ising circuits of Kim et al. to Aer's light
+  cone (7.7·10⁻¹⁵ through five steps, 134 744 strings in 30 ms on one
+  thread) and to qiskit-addon-obp string for string, with and without
+  scaled Pauli–Lindblad noise (2.1·10⁻¹⁵); qiskit-addon-obp joins the
+  cross-validation.
+
+- **Transport to a trap** (1.63, `walks::transport`: `TransportOptions`,
+  `TransportResult`, `SolveReport`, `DephasingOptimum`,
+  `TransportState`, `MAX_TRANSPORT_WORK`, `MAX_TRANSPORT_FACTOR_ENTRIES`;
+  `with_site_energies`, `with_traps`, `with_losses`,
+  `with_node_dephasing`, `transport`, `dephasing_scan`,
+  `optimal_dephasing` and `transport_trace` on `DephasingWalk`,
+  `SymmetricOpenWalk` and `HypercubeOpenWalk`, `transport_from` and
+  `dark_states` on `DephasingWalk`; `ContinuousWalk::with_site_energies`;
+  Python keyword arguments `site_energies`, `node_dephasing`, `traps` and
+  `losses` and the same methods; `qso transport`, `qso walk --energies`):
+  open walks with traps (`H_eff = H − iΣκ_t P_t − (i/2)ΣΓ_j P_j`, the sink
+  filling at `2κ_t ρ_tt`), losses, site energies and dephasing per node.
+  The efficiency `η` and the mean arrival time `τ` come from
+  `X = ∫ρ dt` and `Y = ∫tρ dt` by linear solves, without time steps:
+  dense up to 2048 nodes (a closure onto the bright states, one complex
+  Schur form with Bartels–Stewart solves, GMRES over the populations that
+  dephasing feeds, iterative refinement), and on orbitals (an adjoint
+  solve for the bright part of the start, then a forward solve, GMRES
+  preconditioned by a banded LU after reverse Cuthill–McKee): K_N on ten
+  orbitals at any size the symmetric walk accepts, hypercubes up to
+  d = 61. Every solve reports its iterations, backward error and a
+  condition estimate, and every result an error estimate of `η`, the
+  loss and the weight never absorbed (`η + lost + dark = 1`). Dark states
+  (`dark_states`), scans over a dephasing rate added to every node (at
+  most two Schur forms for the whole scan: one for the positive rates,
+  one for rate 0), the rate of highest efficiency (grid
+  and golden section), and traces of the sinks and the loss in time. The
+  detuned dimer matches SymPy's exact rationals (`η = 32000/38881`,
+  `τ = 139260/38881` at dephasing 1; best rate 39/20 with `η = 800/963`),
+  complete graphs `1/(N − 1)`, `1/(N − 2)` and 1 (Caruso et al.) dense
+  and on orbitals, the hypercube without dephasing the column chain, and
+  the FMO complex, random graphs and hypercubes QuTiP's `liouvillian` and
+  `mesolve` (SymPy joins the cross-validation). `linalg` gains
+  crate-internal GMRES (1.54's, with a backward-error stop), complex
+  Schur form and Sylvester solver, and banded LU.
+
+- **Coupled-cluster references** (1.62, `chemistry::cc`: `mp2`, `ccsd`,
+  `ccsd_t`, `CcOptions`, `Mp2`, `Ccsd`, `CcsdT`, `MAX_SPIN_ORBITALS`;
+  Python `HartreeFock.mp2`, `.ccsd`, `.ccsd_t`; `qso scf --mp2 --ccsd
+  --ccsd-t` with `--frozen`): MP2 in canonical RHF and UHF orbitals with
+  its same-spin and opposite-spin parts; CCSD in spatial orbitals for
+  closed shells and in spin orbitals for UHF and ROHF (Stanton–Gauss
+  equations with the whole Fock matrix), Jacobi steps with DIIS and the
+  T1 diagnostic; (T) for closed shells and UHF; frozen cores; MP2 and
+  (T) refuse orbitals that are not canonical (`CANONICAL_TOLERANCE`).
+  Equal to PySCF's MP2, CCSD, `ccsd_t` and `uccsd_t` to 2.1·10⁻¹⁰ Ha on
+  43 closed- and open-shell cases (water, LiH, N₂, OH, NH₂, O₂ in the
+  tests; water, HF, HCl, NH₃, CO, CH₂, NO in the cross-validation); CCSD
+  equal to full CI for two electrons; size-consistent to 10⁻⁹ Ha. Propyne in cc-pVDZ
+  (62 functions): CCSD(T) in 12 s on one core.
+
+- **Error models of long experiments, windows in parallel** (1.61,
+  `qec::RepeatedCircuit`, `repetition_code_memory_repeated`,
+  `surface_code_memory_repeated`, `css_code_memory_repeated`,
+  `WindowDecoder::parallel`, `ParallelWindowOptions`,
+  `DecoderChoice::ParallelWindowMatching`/`ParallelWindowBpOsd`,
+  `DecoderChoice::build_for_repeated`, `logical_error_rate_repeated`,
+  `MAX_REPEATED_OPERATIONS`, `MAX_REPEATED_ROUNDS`; Python
+  `RepeatedCircuit`, the `*_memory_repeated` functions,
+  `WindowDecoder.parallel`, `logical_error_rate(decoder=
+  "parallel_window_matching" | "parallel_window_bposd", commit, buffer)`
+  on either kind of circuit; `qso qec --parallel --commit --buffer`):
+  circuits that keep their repeated blocks (Stim's `REPEAT`, memory
+  experiments of up to 10⁷ rounds), sampled as they run and expanded
+  where they fit, whose detector error models fold once an iteration
+  repeats the next one shifted (10⁵ rounds of distance 5 in 1.4 s; equal
+  to Stim's term by term for its generated circuits of up to 2·10⁴
+  rounds); parallel windows in the manner of Skoric et al., independent
+  windows and then the seams between them, each pass on threads (2 to 2.4
+  times as fast on four cores), streamed with the same prediction.
+
+- **NV centres at their level anticrossings** (1.60,
+  `spin::NuclearOpticalNv`, `NuclearSpin`, `AnticrossingState`,
+  `Photophysics::gupta`, Python `spin.NuclearOpticalNv`): the seven-level
+  optical cycle of 1.40 with the nitrogen nucleus (¹⁵N, or ¹⁴N with its
+  quadrupole) and optionally one ¹³C in the product basis, full hyperfine
+  tensors in both triplets, the jumps acting on the electron; steady
+  states, nuclear polarisation over all levels and within the ground
+  `m_s = 0`, field scans and the field sensitivity of the fluorescence;
+  a microwave in the laboratory frame whose periodic steady state is
+  solved over its harmonics by a matrix continued fraction. ¹⁵N is
+  polarised to 0.95 at the excited-state anticrossing with Gupta's rates
+  (0.81 with Tetienne's, whose singlet returns to `m_s = ±1` almost as
+  often as to 0); 20 μT across the axis dim the ground-state
+  anticrossing by 17 %, 3.9 μT/√Hz at 1 % collection; near it a 15 MHz
+  microwave shifts its 20 MHz line by 3 MHz (Bloch–Siegert), which the
+  rotating-wave model misses. A steady state that is not unique (a
+  nucleus that neither relaxes nor is flipped by its couplings) is
+  refused, and scans are bounded in their total work
+  (`anticrossing::MAX_ANTICROSSING_SCAN_WORK`).
+
+- **Reactions of two spin-carrying reactants** (1.59, `spin::Route`,
+  `Reactions::add_routed_reaction`, `Reactions::routes`, Python
+  `Reactions.add_reaction(routes=…)` and `Reactions.routes`): routes
+  carry spins from any reactant site into any product site. A product
+  site that takes spins from both reactants of `A + B → C` forms in the
+  product of their reduced states at `k[A][B]` (the reactants
+  uncorrelated, as in a well-mixed solution), a product of `C → A + B`
+  takes its partial trace, two products of a reaction may both be sites,
+  and every site keeps its relaxation. The quadratic source is written
+  exactly as transfers with the partner's reference state inside the
+  exponentials, a drift and a remainder; steps are predicted, corrected
+  until they settle, checked against their halves and shortened where
+  the remainder turns faster than they resolve. SABRE whose complex
+  keeps its hydrides through substrate exchange and swaps them with a
+  hydrogen pool: the free ¹⁵N reaches 48.3 % after 60 s (1.50's fresh
+  hydrides: 73.9 %), and 1.5 % when the pool is not renewed from the gas
+  (its singlet falls to 0.35). PHIP of a ¹³C substrate from a pool whose
+  singlet decays at 2 s: −6.0 % on the product's ¹³C instead of −9.65 %.
+  Equal to 1.50 with a partner held in its state, to the equations
+  written out, to molecules reacting at random within their standard
+  error, to the closed-form kinetics of `A + B ⇌ C` and to a steady
+  state found by Newton's method.
+
+- **Interacting walkers on any symmetric graph** (1.58,
+  `walks::GroupInteractingWalk`, Python `GroupInteractingWalk`): bosons,
+  fermions or distinguishable particles with on-site and neighbour
+  interaction on any graph, reduced by a group of its automorphisms (the
+  start's stabiliser, or the whole group with orbit states), on the
+  orbits reachable from the start found from minimal images along a chain
+  of point stabilisers (Jefferson et al., J. Algebra 521, 481 (2019)),
+  each stabiliser built exactly by a randomised Schreier–Sims run that
+  stops at the known order. Three fermions on Paley(3209): 5.5·10⁹
+  configurations on 1068 orbits in 13 s; three bosons on a circulant of
+  2000 nodes: 334 334 orbits in 8 s. Equal to the full walk, to 1.43's
+  union–find orbits, to Burnside's lemma and to permanents and
+  determinants of closed-form amplitudes.
+
+- **Decoding in windows** (1.57, `qec::WindowDecoder`, `WindowStream`,
+  `DetectorCircuit::detector_layers`): sliding windows of rounds that
+  commit the corrections of their first rounds and carry the rest of the
+  syndrome forward (overlapping recovery in the commit-and-buffer form of
+  Skoric et al.), with sparse matching (matched pairs committed, the
+  window's future end as a boundary) or BP+OSD (errors committed);
+  windows of one shape share a decoder; detection events can be given
+  round by round. `DecoderChoice::WindowMatching` and `WindowBpOsd`,
+  Python `WindowDecoder` and `logical_error_rate(decoder="window_…")`,
+  `qso qec --window --commit`. Equal to the whole decoding when a window
+  covers it; on a distance-5 surface code over 40 rounds the failures
+  fall from 7829 (windows of one round) to 2197 of 20 000 (twenty rounds),
+  as for the whole decoding; 1.1 to 1.5 µs per round and shot from 100
+  to 4000 rounds; BP+OSD on the [[72, 12, 6]] code over 48 rounds in 59 s
+  instead of 76 s. Where a window's decoder finds no correction (a
+  boundary only in the past, as with reset errors), a fallback with the
+  errors that reach back decodes it. The error model's propagation now
+  starts each pass at its first component, and its work estimate counts
+  that, which admits about twice the rounds (4000 rounds of distance 5
+  in 30 s).
+
+- **Product-formula bounds that know which terms commute** (1.56,
+  `TrotterBounds::commutators`, `TrotterBounds::average`,
+  `trotter_steps`): the error series of a Trotter–Suzuki step with exact
+  coefficients up to a degree and the remainder of the commutator
+  expansion of Childs, Su, Tran, Wiebe and Zhu (Phys. Rev. X 11, 011020
+  (2021)), summed over the nested commutators of the Pauli terms that do
+  not commute (computed in place, indexed by qubit), with the error
+  generator also factored in the middle of the formula; a bound on the
+  error averaged over states (the normalised Frobenius norm, the root mean
+  square over random states); and the steps for a target error from both
+  (`trotter_steps` in Rust and Python, `qso trotter --epsilon`).
+  Heisenberg chains of Childs et al. at fourth order, t = n, ε = 10⁻³:
+  295 steps at n = 10 against 645 published (126 empirical) and 5853 at
+  n = 64 against 11 198, in 1 to 4 s per chain; at eight spins the
+  bound is 30 times the exact error where that of 1.32 was 10⁶ to 10⁷
+  times.
+
+- **Relaxation applied without storing it** (1.55): the Redfield
+  superoperator applied from its terms by operator products where a
+  stored block would exceed memory (Krylov propagation of nine and ten
+  relaxing spins whose superoperator would need 6 to 74 GB, at most
+  1.5 GB), its field derivative analytically (the affine operators and
+  the resolvent of the spectral densities, defined at level crossings),
+  and field profiles that build the relaxation at every step's field
+  instead of interpolating it where the nodes would not fit (eight spins
+  of SABRE-SHEATH in 0.45 GB instead of 9.4 GB; `control_cost` names the
+  method `matrix-free`).
+
+- **Exchange and reactions on sparse blocks** (1.54, `spin::Exchange`,
+  `spin::Reactions`): the joint blocks of chemical exchange and reaction
+  kinetics beyond 2048 elements, propagated by Krylov steps (or dense
+  exponentials, whichever costs less), for delays, sweeps and free
+  induction decays; steady states of exchange by GMRES with a
+  preconditioner in the eigenbasis of every site's Hamiltonian; field
+  profiles of exchange on sparse blocks with the relaxation and exchange
+  interpolated over the field range (`Exchange.profile_relaxation_error`
+  in Rust and Python). SABRE-SHEATH with nine spins in the complex and
+  seven in the free substrate: the steady state in 166 s, a second of
+  build-up in 5 s, a field-profile evaluation with its gradient in 56 s.
+  Equal to the dense blocks where both run, and to a Monte Carlo of
+  reaction events within its standard error.
+
+- **Interacting walkers without visiting every configuration** (1.53,
+  `walks::CoordinateInteractingWalk`): bosons, fermions or distinguishable
+  particles with on-site and neighbour interaction on Hamming graphs
+  (with hypercubes and complete graphs), Johnson and Kneser graphs, from
+  any start, reduced by the start's pointwise stabiliser in the
+  permutations of the places. Orbits are named by canonical forms of the
+  configurations (with the stabiliser's order and the fermionic sign) and
+  found by breadth-first search, so neither the graph nor the
+  configurations are listed: three bosons on `Q₂₀` (1.9·10¹⁷
+  configurations) have 156 240 orbits in 9 s. Equal to the full walk on
+  small graphs and to the closed-form permanents and determinants of free
+  particles on `Q₂₀` and `H(8, 4)`. In Python:
+  `CoordinateInteractingWalk.hamming`, `.johnson`, `.kneser`.
+
+- **Logical error rates below sampling** (1.52, `qec::splitting`):
+  `splitting_failure_rate` carries the failure rate of a family of
+  circuits from a start rate, where it is sampled, down to rates of
+  10⁻⁹ and below by the splitting method of Bravyi and Vargo: Metropolis
+  chains over the failing error configurations at falling rates
+  (removals, additions and local swaps), the ratios of consecutive rates
+  by Bennett's acceptance ratio, standard errors from each chain's
+  influence on the whole product, any decoder (matching, BP+OSD, …).
+  `leading_failures` gives the leading term `A·p^w`, exactly by decoding
+  every configuration of at most `⌈d/2⌉` errors when they are few
+  enough, otherwise as a lower bound from the subsets of the lightest
+  logical errors; `enumerated_failure_rate` gives the exact rate of small
+  models with a bound on the rest. Splitting equals the enumeration from
+  5·10⁻¹¹ (repetition code) to 4.5·10⁻¹³ ([[72, 12, 6]] under BP+OSD)
+  and direct sampling where that reaches; surface codes of distance 7 at
+  p = 10⁻⁴ take 20 s. In Python: `splitting_failure_rate`,
+  `leading_failures`, `enumerated_failure_rate`.
+
+- **Field profiles with relaxation beyond six spins** (1.51, `spin`):
+  `control_transfer` and `optimize_control` take field profiles with
+  relaxation on the sparse blocks of 1.46 instead of the dense generator
+  (six spins ½ at most). The relaxation (Lindblad, Redfield and the drift
+  towards the thermal state) is interpolated over the profile's field
+  range by Chebyshev polynomials on 5 to 33 nested Lobatto nodes, built
+  once per optimisation, with a stated error below `FIELD_TOLERANCE`
+  (10⁻¹⁰ of its largest entry and of the drift column's); ranges whose
+  error stays above `MAX_FIELD_ERROR` (10⁻⁶) are refused, and so are
+  levels that memory or build work would stop. The field derivative is the
+  interpolant's, paired by the Gauss–Legendre gradients of 1.46.
+  `SpinSystem::field_relaxation_error` gives the stated error and the
+  nodes; `control_cost` reports `"sparse"`. Gradients equal the dense
+  generator's, seven relaxing spins follow central differences, and the
+  SABRE-SHEATH transfer peaks at the level anti-crossing. In Python:
+  `field_relaxation_error`, `spin.FIELD_TOLERANCE`, `spin.MAX_FIELD_ERROR`.
+
+- **Hyperpolarisation with reaction kinetics** (1.50, `spin::Reactions`):
+  spin sites whose amounts change by reactions of first and second order
+  with species without spins (`Participant`, `Reaction`, `Species`).
+  The amounts follow their rate equations; each site's density matrix is
+  unnormalised, its trace its amount, and every reaction event creates
+  the product with the carried spins of its source and fresh spins (the
+  parahydrogen singlet) for the rest. Propagated by exponentials of the
+  joint blocks with the inhomogeneous terms integrated as quadratics and
+  steps that follow the kinetics (and, for spins carried at a rate that
+  changes, the frequencies of the blocks they feed), so that coherences
+  formed or carried at any rate keep their phase; steady chemistry takes
+  one step however fast, stiff kinetics are refused, and the work of all
+  events is checked before the first step. `amounts`, `evolve` (pulses, delays, fields,
+  sweeps), `advanced`. PASADENA, ALTADENA with a field ramp during the
+  reaction and SABRE with a consumed catalyst; closed forms to 10⁻¹⁰, the
+  steady case equal to `Exchange`. In Python: `spin.Reactions`.
+
+- **Relaxation beyond isotropic tumbling** (1.49, `spin`): Redfield
+  relaxation with anisotropic rotational diffusion
+  (`SpinSystem::with_diffusion`, any symmetric diffusion tensor in the
+  molecular frame; `axial_diffusion`) and model-free internal motion of
+  groups of interactions (`SpinSystem::set_internal_motion`,
+  `ModelFree::lipari_szabo`, `ModelFree::extended`, `Interaction`). The
+  correlation functions become sums of exponentials (modes): the five
+  eigentensors of the diffusion operator (Woessner), times the internal
+  correlation function of each group; cross-correlations between
+  dipolar couplings and shielding included. `correlation_function` and
+  `spectral_density` give the normalised functions. ¹⁵N–¹H `R₁`, `R₂`
+  and `σ_NH` follow the closed forms of every model to 10⁻⁹, the TROSY
+  rate follows Goldman's as a function of the angle, and isotropic
+  diffusion with order parameters of 1 equals 1.34 to 10⁻¹². In Python:
+  `with_diffusion`, `set_internal_motion`, `spin.ModelFree`,
+  `spin.axial_diffusion`.
+
+- **Open walks on large symmetric graphs** (1.48, `walks::symmetric`):
+  `Orbitals` and `SymmetricOpenWalk` beyond 8192 nodes. There the
+  orbitals are the orbits of the stabiliser of one point of each orbit
+  on points, found by union–find on the points along elements of the
+  stabiliser (every Schreier generator for small orbits, random elements
+  from product replacement otherwise), in memory of the points times the
+  orbits on points. The orbitals are numbered as the union–find on all
+  pairs numbers them, and both give the same walk (a merge missed by the
+  random elements would only split orbitals, which keeps invariant states
+  exact); the generator is read off at one representative pair per
+  orbital as before. Q₁₄ to Q₁₈ follow `HypercubeOpenWalk` to 10⁻¹²,
+  H(4, 10) the product of walks on K₁₀ to 10⁻¹³, and J(24, 4) (10 626
+  nodes) without dephasing the quotient walk of its distance partition to
+  10⁻¹². Limits: `MAX_SUBORBIT_LABELS` (2²⁷ labels, checked before
+  anything is built) and `MAX_SUBORBIT_WORK` (an estimate of 10¹¹ point
+  images, checked once the Schreier trees are built).
+
+### Changed
+
+- **Open walks for transport** (1.63): `DephasingWalk::new` accepts up to
+  2048 nodes (transport); `evolve`, `populations` and `transport_trace`
+  still refuse more than 512. `ContinuousWalk` computes its
+  eigendecomposition on first use instead of in `new` (Python releases
+  the interpreter lock for it). `ProductOpenWalk::new` refuses factors
+  with traps or losses, whose marginals are not distributions.
+
+- **Error models in one pass backwards** (1.61): what each error flips
+  comes from one pass backwards through the circuit, the transpose of
+  propagating frames forwards, in time linear in the rounds (4000 rounds
+  of a distance-5 surface code: 1.05 s instead of 30 s); the models are
+  the same term by term (merged probabilities to rounding). The pass
+  merges errors as it goes, so models are no longer limited by their
+  error components (`MAX_COMPONENTS` now limits `explain_errors` only),
+  and a circuit that needed too much propagation work before (two
+  million noisy measurements) builds its model. It also checks that
+  detectors and observables are deterministic, exactly, where the frame
+  sampler drew random Z frames. `MAX_MODEL_WORK` counts the entries the
+  pass touches. The frame sampler keeps only the measurement records a
+  detector can still reach. `qso qec` builds memory experiments beyond
+  10 000 rounds as repeated circuits and reads Stim files too long to
+  expand with their blocks; `--commit` without `--window` or
+  `--parallel` is refused by the command, not by its argument parser.
+
+- Field profiles with relaxation no longer use the dense generator, so
+  `MAX_CONTROL_LIOUVILLE` (six spins ½) no longer limits them; their cost
+  is estimated and checked as for rf controls (`control_cost` reports
+  `"sparse"` with `d² + 1` coefficients). Declared symmetries are not
+  used for field profiles.
+- `coordinate_permutations` takes up to 20 coordinates (was 13).
+- `qso scf --frozen` also applies to `--mp2`, `--ccsd` and `--ccsd-t`;
+  `--active` without `--fci` or `--fcidump` is refused with its own
+  message.
+- Beyond 8192 nodes, `SymmetricOpenWalk` checks the dephasing term by
+  term (every symmetry maps each partition onto one of the same rate,
+  terms with equal partitions merged), and `Orbitals::coefficients` and
+  `Orbitals::operator`, which are dense, refuse such sizes.
+- `Reactions` accepts two product sites in one reaction (the first takes
+  `carried` and `fresh`, another thermal spins); transfers of reaction
+  kinetics move only the traceless part of their source's deviation from
+  `c/d` (zero but for rounding), which keeps rounding from growing when
+  one reaction feeds two products.
+
+### Fixed
+
+- The thermal drift of Redfield relaxation keeps its digits at low
+  polarisation: `ρ_eq − 1/d` is formed by `expm1` and `log1p` instead of
+  a difference that cancelled (at 300 K it erred by 4·10⁻³ of itself at
+  10 nT and 2·10⁻⁵ at 1 µT, in `evolve` and in optimal control).
+
 ## [1.9.0] — 2026-11-01
 
 Milestones 1.38 to 1.47 of the [roadmap](docs/ROADMAP.md), its ninth and

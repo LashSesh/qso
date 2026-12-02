@@ -39,7 +39,10 @@ use crate::error::{QsoError, Result};
 
 const NONE: u32 = u32::MAX;
 /// Largest edge weight after rounding (as in `MatchingDecoder`), doubled.
-const WEIGHT_SCALE: f64 = (1u64 << 20) as f64;
+pub(crate) const WEIGHT_SCALE: f64 = (1u64 << 20) as f64;
+/// The weight of an edge of infinite length (probability 0): growth and
+/// matching skip it.
+pub(crate) const DISABLED: i64 = i64::MAX;
 
 /// A tight path between two detection events (or one and the boundary):
 /// `u` lies in one region, `v` in the other (`v == NONE` for the
@@ -50,6 +53,20 @@ struct Edge {
     v: u32,
     obs: u64,
     len: i64,
+    /// For a match to the boundary: the graph edge into the boundary
+    /// (`NONE` otherwise).
+    via: u32,
+}
+
+/// A matched pair of detection events of a minimum-weight correction
+/// (`v == u32::MAX` for the boundary), the observables its path flips, and
+/// for a boundary match the graph edge it reaches the boundary through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Matched {
+    pub u: u32,
+    pub v: u32,
+    pub obs: u64,
+    pub via: u32,
 }
 
 impl Edge {
@@ -168,10 +185,16 @@ impl SparseMatchingDecoder {
         } else {
             1.0
         };
+        Self::with_scale(graph, scale)
+    }
+
+    /// The decoder with `scale` integer units per unit of length; edges of
+    /// infinite length are [`DISABLED`].
+    pub(crate) fn with_scale(graph: MatchingGraph, scale: f64) -> Self {
         let weight = graph
             .edges()
             .iter()
-            .map(|e| 2 * (e.length * scale).round() as i64)
+            .map(|e| weight_of(e.length, scale))
             .collect();
         let n = graph.n_detectors();
         Self {
@@ -192,6 +215,13 @@ impl SparseMatchingDecoder {
 
     pub fn graph(&self) -> &MatchingGraph {
         &self.graph
+    }
+
+    /// Set the weight of edge `e` from probability `p` at the decoder's
+    /// scale (as [`SparseMatchingDecoder::new`] weighs it; [`DISABLED`] for
+    /// p = 0); a decoder conditioned shot by shot restores it.
+    pub(crate) fn set_weight(&mut self, e: usize, p: f64) {
+        self.weight[e] = weight_of(super::decoder::edge_length(p), self.scale);
     }
 
     /// Predicted observable flips for the fired detectors (a detector
@@ -222,12 +252,25 @@ impl SparseMatchingDecoder {
     /// The matched pairs of detection events (`u32::MAX` for the
     /// boundary) of a minimum-weight correction.
     pub(crate) fn decode_pairs(&mut self, fired: &[usize]) -> Result<Vec<(u32, u32)>> {
+        Ok(self
+            .decode_matches(fired)?
+            .into_iter()
+            .map(|m| (m.u, m.v))
+            .collect())
+    }
+
+    /// The matches of a minimum-weight correction, with the observables of
+    /// their paths (which add up to the prediction) and the boundary edges
+    /// they end on.
+    pub(crate) fn decode_matches(&mut self, fired: &[usize]) -> Result<Vec<Matched>> {
         let events = self.events(fired)?;
         self.reset();
-        let mut pairs = Vec::with_capacity(events.len());
-        let result = self.solve(&events).map(|()| self.extract(Some(&mut pairs)));
+        let mut matches = Vec::with_capacity(events.len());
+        let result = self
+            .solve(&events)
+            .map(|()| self.extract(Some(&mut matches)));
         self.reset();
-        result.map(|_| pairs)
+        result.map(|_| matches)
     }
 
     /// The fired detectors listed an odd number of times, ascending.
@@ -416,6 +459,9 @@ impl SparseMatchingDecoder {
             let edge = &self.graph.edges()[e];
             let w = if edge.a == v as usize { edge.b } else { edge.a };
             let weight = self.weight[e];
+            if weight == DISABLED {
+                continue;
+            }
             if w == boundary || self.nodes[w].region == NONE {
                 if rate > 0 {
                     debug_assert!(weight >= lr, "node {v} overshot an edge");
@@ -458,6 +504,9 @@ impl SparseMatchingDecoder {
             let edge = &self.graph.edges()[e];
             let w = if edge.a == v as usize { edge.b } else { edge.a };
             let weight = self.weight[e];
+            if weight == DISABLED {
+                continue;
+            }
             if w == boundary {
                 if rate > 0 && lr == weight {
                     action = Some((
@@ -468,6 +517,7 @@ impl SparseMatchingDecoder {
                             v: NONE,
                             obs: node.obs ^ edge.observables,
                             len: node.dist + weight,
+                            via: e as u32,
                         },
                     ));
                     break;
@@ -506,6 +556,7 @@ impl SparseMatchingDecoder {
                         v: target.source,
                         obs: node.obs ^ edge.observables ^ target.obs,
                         len: node.dist + weight + target.dist,
+                        via: NONE,
                     },
                 ));
                 break;
@@ -562,6 +613,7 @@ impl SparseMatchingDecoder {
                 v: up.v,
                 obs: down.obs ^ up.obs,
                 len: down.len + up.len,
+                via: NONE,
             };
             self.form_blossom(
                 vec![parent, r, child],
@@ -930,10 +982,15 @@ impl SparseMatchingDecoder {
     /// The matched pairs below the top-level matching: total observables
     /// and weight (in `MatchingDecoder` units); the pairs of detection
     /// events go to `pairs`.
-    fn extract(&self, mut pairs: Option<&mut Vec<(u32, u32)>>) -> (u64, i64) {
+    fn extract(&self, mut pairs: Option<&mut Vec<Matched>>) -> (u64, i64) {
         let mut pair = |e: &Edge| {
             if let Some(p) = pairs.as_mut() {
-                p.push((e.u, e.v));
+                p.push(Matched {
+                    u: e.u,
+                    v: e.v,
+                    obs: e.obs,
+                    via: e.via,
+                });
             }
         };
         let mut obs = 0u64;
@@ -986,11 +1043,21 @@ impl SparseMatchingDecoder {
     }
 }
 
+/// The doubled integer weight of an edge of this length.
+fn weight_of(length: f64, scale: f64) -> i64 {
+    if length.is_finite() {
+        2 * (length * scale).round() as i64
+    } else {
+        DISABLED
+    }
+}
+
 const NO_EDGE: Edge = Edge {
     u: NONE,
     v: NONE,
     obs: 0,
     len: 0,
+    via: NONE,
 };
 
 #[cfg(test)]

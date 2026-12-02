@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 
 use metatron_qso::algorithms::ansatz::{self, Entanglement};
 use metatron_qso::algorithms::qaoa::{MaxCutQaoa, QaoaConfig, optimize_layerwise_at};
-use metatron_qso::algorithms::time_evolution::{trotter_circuit, trotter_error_bounds};
+use metatron_qso::algorithms::time_evolution::{
+    trotter_circuit, trotter_error_bounds, trotter_steps,
+};
 use metatron_qso::algorithms::{grover, models, vqe::Vqe};
 use metatron_qso::backend::{Backend, DensityMatrixBackend, DeviceBackend, StatevectorBackend};
 use metatron_qso::chemistry::adapt::{AdaptOptions, adapt_vqe_molecule};
@@ -24,18 +26,25 @@ use metatron_qso::mitigation::pec::pec_expectation;
 use metatron_qso::mitigation::zne::{Extrapolation, Folding, zne};
 use metatron_qso::noise::{DeviceModel, NoiseModel};
 use metatron_qso::optimize::{Method, Options};
+use metatron_qso::propagation::{
+    Layer, PauliOperator, PropagationOptions, device_from_json, device_layers, program_circuit,
+    propagate,
+};
 use metatron_qso::qec;
 use metatron_qso::quantum::{
     Circuit, PauliSum, Precision, Program, bitstring, from_qasm2, record_bitstring, to_qasm2,
 };
 use metatron_qso::rng::Rng;
-use metatron_qso::spin::{Event as SpinEvent, Isotope, SpinSystem, Target as SpinTarget};
+use metatron_qso::spin::{
+    Birth, Event as SpinEvent, FREE_ELECTRON_G, Isotope, RadicalPair, Recombination, SpinSystem,
+    Target as SpinTarget,
+};
 use metatron_qso::stabilizer::StabilizerState;
 use metatron_qso::stabilizer::program::{is_clifford_program, sample_program};
 use metatron_qso::walks::{
-    Coin, CoinedWalk, ContinuousWalk, Generator, InteractingWalk, PrettyGoodTransfer, Quotient,
-    QuotientWalk, SpatialSearch, StateTransfer, Statistics, SzegedyWalk, circuits,
-    classical_hitting_times, interacting,
+    Coin, CoinedWalk, ContinuousWalk, DephasingWalk, Generator, InteractingWalk,
+    PrettyGoodTransfer, Quotient, QuotientWalk, SpatialSearch, StateTransfer, Statistics,
+    SzegedyWalk, TransportOptions, circuits, classical_hitting_times, interacting,
 };
 use metatron_qso::{QsoError, Result};
 
@@ -179,6 +188,57 @@ enum Command {
         gamma: f64,
         #[arg(long, value_enum, default_value_t = GeneratorArg::Laplacian)]
         generator: GeneratorArg,
+        /// Site energies added to the diagonal of H, one per node
+        /// (not scaled by --gamma), e.g. 0.5,0,0.
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        energies: Option<Vec<f64>>,
+    },
+    /// Transport to a trap: efficiency (the population that reaches the
+    /// traps), mean arrival time, loss and the weight never absorbed, of
+    /// an open walk with traps, losses, site energies and dephasing per
+    /// node (dense, up to 2048 nodes; hopping by the adjacency matrix
+    /// unless --generator laplacian). Optionally a scan over a uniform
+    /// dephasing rate added to every node, and the best such rate.
+    Transport {
+        #[arg(long, default_value = "path:2")]
+        graph: String,
+        #[arg(long, default_value_t = 0)]
+        start: usize,
+        /// Trap nodes, e.g. 1 or 3,7.
+        #[arg(long, value_delimiter = ',', required = true)]
+        trap: Vec<usize>,
+        /// Trapping rates κ (the sink fills at 2κρ_tt): one for every
+        /// trap, or one per trap.
+        #[arg(long, value_delimiter = ',', default_value = "1")]
+        kappa: Vec<f64>,
+        /// Loss rates Γ (population leaves node j at Γ_j ρ_jj): one for
+        /// every node, or one per node.
+        #[arg(long, value_delimiter = ',')]
+        loss: Option<Vec<f64>>,
+        /// Dephasing rates: one for every node, or one per node.
+        #[arg(long, value_delimiter = ',')]
+        dephasing: Option<Vec<f64>>,
+        /// Site energies, one per node (not scaled by --gamma).
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        energies: Option<Vec<f64>>,
+        #[arg(long, default_value_t = 1.0)]
+        gamma: f64,
+        #[arg(long, value_enum, default_value_t = GeneratorArg::Adjacency)]
+        generator: GeneratorArg,
+        /// Also report these uniform dephasing rates added to every node,
+        /// e.g. 0,1,3,10,100.
+        #[arg(long, value_delimiter = ',')]
+        scan: Option<Vec<f64>>,
+        /// Also find the uniform added dephasing rate of highest
+        /// efficiency in LOW,HIGH (0 < LOW < HIGH).
+        #[arg(long, value_delimiter = ',', value_name = "LOW,HIGH")]
+        best_rate: Option<Vec<f64>>,
+        /// States coupled to the traps (and lossier nodes) more weakly than
+        /// this, relative to the largest entry of H after removing its mean
+        /// diagonal (the hopping or the site energies, whichever is
+        /// larger), count as dark; in (0, 1e-2].
+        #[arg(long, default_value_t = 1e-10)]
+        dark_tolerance: f64,
     },
     /// Walk of several bosons, fermions or distinguishable particles with
     /// on-site (U) and neighbour (V) interaction (hopping by the adjacency
@@ -353,8 +413,44 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
+    /// ⟨O⟩ of an OpenQASM circuit on up to 16384 qubits by Pauli
+    /// propagation: the observable is carried backwards through the gates
+    /// (at most four qubits each) and the device's channels, exactly or
+    /// truncated with a rigorous bound on the error. Final measurements
+    /// are left out (the value is that of the state before them); other
+    /// measurements, resets and conditions are refused.
+    Propagate {
+        file: std::path::PathBuf,
+        /// Observable on the circuit's qubits, e.g. "Z57" or "X0 X69 + 0.5 Z3".
+        #[arg(long)]
+        observable: String,
+        /// Device description (JSON, up to 16384 per-qubit entries): its
+        /// gate rules, idle relaxation and spectators become channels;
+        /// readout errors are not applied.
+        #[arg(long)]
+        device: Option<std::path::PathBuf>,
+        /// Initial computational basis state as a bit string, qubit 0 on
+        /// the right (default all zeros).
+        #[arg(long)]
+        state: Option<String>,
+        /// Drop strings whose coefficient is smaller in magnitude
+        /// (counted in the truncation bound).
+        #[arg(long, default_value_t = 0.0)]
+        min_coefficient: f64,
+        /// Drop strings with more non-identity factors (counted in the
+        /// truncation bound).
+        #[arg(long)]
+        max_weight: Option<usize>,
+        /// Most strings held at once; more is an error.
+        #[arg(long, default_value_t = metatron_qso::propagation::DEFAULT_MAX_TERMS)]
+        max_terms: usize,
+        /// Also print the observable carried back to the start of the circuit.
+        #[arg(long)]
+        operator: bool,
+    },
     /// Hartree–Fock of a molecule from its geometry (STO-3G, 6-31G, 6-31G* or cc-pVDZ;
-    /// H to Ar), optionally full CI in an active space and an FCIDUMP file.
+    /// H to Ar), optionally MP2, CCSD or CCSD(T), full CI in an active space and an
+    /// FCIDUMP file.
     Scf {
         /// Atoms in ångström, e.g. "H 0 0 0; H 0 0 0.735".
         #[arg(long)]
@@ -378,7 +474,8 @@ enum Command {
         #[arg(long)]
         cartesian: bool,
         /// Doubly occupied orbitals folded into the core energy (with
-        /// --fci or --fcidump).
+        /// --fci or --fcidump) or left uncorrelated (with --mp2, --ccsd or
+        /// --ccsd-t).
         #[arg(long, default_value_t = 0)]
         frozen: usize,
         /// Orbitals kept after the frozen ones (default: all; with --fci or
@@ -391,6 +488,15 @@ enum Command {
         /// Full CI in the frozen-core active space.
         #[arg(long)]
         fci: bool,
+        /// Second-order Møller–Plesset energy (RHF or UHF).
+        #[arg(long)]
+        mp2: bool,
+        /// Coupled-cluster singles and doubles.
+        #[arg(long)]
+        ccsd: bool,
+        /// CCSD and its perturbative triples (RHF of a closed shell or UHF).
+        #[arg(long)]
+        ccsd_t: bool,
         /// Write the active-space Hamiltonian as an FCIDUMP file.
         #[arg(long)]
         fcidump: Option<std::path::PathBuf>,
@@ -438,6 +544,32 @@ enum Command {
         #[arg(long)]
         rates: bool,
     },
+    /// Radical pairs: singlet, triplet and escape yields of a pair of
+    /// electrons with their nuclei (a spin system with exactly two
+    /// electrons), against the field, and the nuclear polarisation (CIDNP)
+    /// of the products.
+    RadicalPair {
+        /// JSON file with the spin system (two electrons and their nuclei).
+        system: std::path::PathBuf,
+        /// Recombination from the singlet and the triplet, and escape
+        /// (s⁻¹), e.g. 2e7,2e7,0.
+        #[arg(long, value_delimiter = ',', required = true)]
+        rates: Vec<f64>,
+        /// Recombination term: Haberkorn's, or with Jones, Maeda and Hore's
+        /// extra decay of singlet–triplet coherences.
+        #[arg(long, value_enum, default_value_t = RecombinationArg::Haberkorn)]
+        recombination: RecombinationArg,
+        /// Electron state the pair is born in (the nuclei maximally mixed).
+        #[arg(long, value_enum, default_value_t = BirthArg::Singlet)]
+        birth: BirthArg,
+        /// Fields (T): a list B1,B2,… or a sweep FROM:TO:POINTS (default:
+        /// the system's field).
+        #[arg(long)]
+        fields: Option<String>,
+        /// Also print ⟨I_z⟩ of every nucleus in each product (CIDNP).
+        #[arg(long)]
+        cidnp: bool,
+    },
     /// Trotter–Suzuki circuit for exp(−iHt) with its error bound.
     Trotter {
         /// Hamiltonian, e.g. "Z0 Z1 + 0.5 X0 + 0.5 X1".
@@ -456,12 +588,16 @@ enum Command {
         /// Write the circuit as OpenQASM 2.0.
         #[arg(long)]
         output: Option<std::path::PathBuf>,
+        /// Also report the steps for which the error bounds (worst case
+        /// and averaged over states) are at most this target.
+        #[arg(long)]
+        epsilon: Option<f64>,
     },
     /// Memory experiment of a repetition, rotated surface, triangular
     /// colour or bivariate bicycle code under circuit-level depolarizing
-    /// noise: sampled with Pauli frames and decoded by union-find,
-    /// minimum-weight matching or BP+OSD (colour and bicycle codes need
-    /// BP+OSD).
+    /// noise (optionally with a share of heralded erasures): sampled with
+    /// Pauli frames and decoded by union-find, minimum-weight matching or
+    /// BP+OSD (colour and bicycle codes need BP+OSD).
     Qec {
         #[arg(long, value_enum, default_value_t = CodeArg::Surface)]
         code: CodeArg,
@@ -512,7 +648,138 @@ enum Command {
         /// 4096 detectors.
         #[arg(long, requires = "circuit_distance")]
         symmetry: bool,
+        /// Decode in sliding windows of this many layers (matching or
+        /// bposd), committing --commit of them. A layer is a block of
+        /// detectors declared one after another: a round of the generated
+        /// memory experiments, and of Stim circuits that declare a round's
+        /// detectors together.
+        #[arg(long)]
+        window: Option<usize>,
+        /// Rounds each window commits (sliding windows: default half the
+        /// window, rounded up; parallel windows: required).
+        #[arg(long)]
+        commit: Option<usize>,
+        /// Decode in parallel windows (Skoric et al.): windows committing
+        /// --commit rounds with --buffer on each side decoded on threads,
+        /// then the seams between them (matching or bposd).
+        #[arg(long, requires = "commit", conflicts_with = "window")]
+        parallel: bool,
+        /// Rounds of buffer on each side of a parallel window (default:
+        /// --commit).
+        #[arg(long, requires = "parallel")]
+        buffer: Option<usize>,
+        /// Share of every noise probability that is a heralded erasure of
+        /// each qubit of the operation (Stim's HERALDED_ERASE, its herald
+        /// a detector of the round), in [0, 1]. Decoders condition on the
+        /// heralds that fired (union-find, matching, BP+OSD; not with
+        /// windows, correlated matching or the circuit distance). Circuit
+        /// files with HERALDED_ERASE or HERALDED_PAULI_CHANNEL_1 are decoded
+        /// in the same way without this option.
+        #[arg(long, default_value_t = 0.0, conflicts_with = "circuit")]
+        erasure_share: f64,
     },
+}
+
+/// A circuit of the qec command: flat, or with its rounds (or a Stim
+/// file's REPEAT blocks) kept as repeated blocks when it is too long to
+/// expand.
+enum Experiment {
+    Flat(qec::DetectorCircuit),
+    Repeated(qec::RepeatedCircuit),
+}
+
+impl Experiment {
+    fn n_qubits(&self) -> usize {
+        match self {
+            Experiment::Flat(c) => c.n_qubits(),
+            Experiment::Repeated(c) => c.n_qubits(),
+        }
+    }
+
+    fn n_detectors(&self) -> usize {
+        match self {
+            Experiment::Flat(c) => c.n_detectors(),
+            Experiment::Repeated(c) => c.n_detectors(),
+        }
+    }
+
+    fn n_observables(&self) -> usize {
+        match self {
+            Experiment::Flat(c) => c.n_observables(),
+            Experiment::Repeated(c) => c.n_observables(),
+        }
+    }
+
+    fn to_stim(&self) -> Result<String> {
+        match self {
+            Experiment::Flat(c) => c.to_stim(),
+            Experiment::Repeated(c) => c.to_stim(),
+        }
+    }
+
+    fn model(&self) -> Result<qec::DetectorErrorModel> {
+        match self {
+            Experiment::Flat(c) => qec::detector_error_model(c, false),
+            Experiment::Repeated(c) => c.detector_error_model(false),
+        }
+    }
+
+    /// The logical error rate with `kind`, and the herald detectors its
+    /// decoder conditions on. A circuit with herald detectors is decoded,
+    /// as the library routes it, by a `ConditionedDecoder` built from the
+    /// heralded model that also counts them, so the model is built once.
+    fn rate(
+        &self,
+        shots: usize,
+        seed: u64,
+        kind: qec::DecoderChoice,
+    ) -> Result<(qec::LogicalErrorRate, usize)> {
+        let method = match kind {
+            qec::DecoderChoice::UnionFind => Some(qec::HeraldedMethod::UnionFind),
+            qec::DecoderChoice::Matching => Some(qec::HeraldedMethod::Matching),
+            qec::DecoderChoice::BpOsd => {
+                Some(qec::HeraldedMethod::BpOsd(qec::BpOsdOptions::default()))
+            }
+            _ => None,
+        };
+        if let Some(method) = method.filter(|_| self.heralded()) {
+            // Matching graphs need the decomposed base, BP+OSD takes it
+            // whole (as `DecoderChoice::build_for`).
+            let decompose = !matches!(method, qec::HeraldedMethod::BpOsd(_));
+            let model = match self {
+                Experiment::Flat(c) => qec::heralded_error_model(c, decompose)?,
+                Experiment::Repeated(c) => c.heralded_error_model(decompose)?,
+            };
+            let heralds = model.herald_detectors().len();
+            if heralds > 0 {
+                let mut decoder = qec::ConditionedDecoder::new(&model, method)?;
+                let rate = match self {
+                    Experiment::Flat(c) => {
+                        qec::logical_error_rate_decoding(c, shots, seed, &mut decoder)?
+                    }
+                    Experiment::Repeated(c) => {
+                        qec::logical_error_rate_repeated_decoding(c, shots, seed, &mut decoder)?
+                    }
+                };
+                return Ok((rate, heralds));
+            }
+        }
+        // No herald detectors (or a decoder that refuses them).
+        let rate = match self {
+            Experiment::Flat(c) => qec::logical_error_rate_using(c, shots, seed, kind)?,
+            Experiment::Repeated(c) => qec::logical_error_rate_repeated(c, shots, seed, kind)?,
+        };
+        Ok((rate, 0))
+    }
+
+    /// Whether the circuit has heralded operations (HERALDED_ERASE or
+    /// HERALDED_PAULI_CHANNEL_1).
+    fn heralded(&self) -> bool {
+        match self {
+            Experiment::Flat(c) => c.has_extended(),
+            Experiment::Repeated(c) => c.has_extended(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -553,6 +820,125 @@ enum ChemMethodArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum RecombinationArg {
+    Haberkorn,
+    JonesMaedaHore,
+}
+
+impl From<RecombinationArg> for Recombination {
+    fn from(r: RecombinationArg) -> Self {
+        match r {
+            RecombinationArg::Haberkorn => Recombination::Haberkorn,
+            RecombinationArg::JonesMaedaHore => Recombination::JonesMaedaHore,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BirthArg {
+    Singlet,
+    #[value(name = "t0", alias = "triplet-zero")]
+    TripletZero,
+    #[value(name = "t+", alias = "triplet-plus")]
+    TripletPlus,
+    #[value(name = "t-", alias = "triplet-minus")]
+    TripletMinus,
+    Triplet,
+    Uncorrelated,
+}
+
+impl From<BirthArg> for Birth {
+    fn from(b: BirthArg) -> Self {
+        match b {
+            BirthArg::Singlet => Birth::Singlet,
+            BirthArg::TripletZero => Birth::TripletZero,
+            BirthArg::TripletPlus => Birth::TripletPlus,
+            BirthArg::TripletMinus => Birth::TripletMinus,
+            BirthArg::Triplet => Birth::Triplet,
+            BirthArg::Uncorrelated => Birth::Uncorrelated,
+        }
+    }
+}
+
+/// The fields (T) of the radical-pair command: a list `B1,B2,…` or a
+/// sweep `FROM:TO:POINTS` of evenly spaced fields.
+fn pair_fields(spec: &str) -> Result<Vec<f64>> {
+    let number = |s: &str| -> Result<f64> {
+        s.trim()
+            .parse::<f64>()
+            .map_err(|_| QsoError::Parse(format!("field '{}'", s.trim())))
+    };
+    let parts: Vec<&str> = spec.split(':').collect();
+    match parts.as_slice() {
+        [list] => list.split(',').map(number).collect(),
+        [from, to, points] => {
+            let (from, to) = (number(from)?, number(to)?);
+            let points: usize = points
+                .trim()
+                .parse()
+                .map_err(|_| QsoError::Parse(format!("points '{}'", points.trim())))?;
+            match points {
+                0 => Err(QsoError::invalid(
+                    "fields",
+                    "a sweep needs at least one point",
+                )),
+                1 => Ok(vec![from]),
+                n => Ok((0..n)
+                    .map(|i| from + (to - from) * i as f64 / (n - 1) as f64)
+                    .collect()),
+            }
+        }
+        _ => Err(QsoError::Parse(format!(
+            "'{spec}' is neither B1,B2,… nor FROM:TO:POINTS"
+        ))),
+    }
+}
+
+/// The half-effect field of a sweep `(field, Φ_S)` in increasing field
+/// that starts at zero field: the first field at which `Φ_S − Φ_S(0)`
+/// reaches half its value at the highest field of the sweep (not
+/// necessarily the saturated effect), interpolated linearly between the two
+/// fields around it; otherwise why there is none.
+fn half_effect_field(curve: &[(f64, f64)]) -> std::result::Result<f64, String> {
+    let (Some(&(b0, y0)), Some(&(b_end, y_end))) = (curve.first(), curve.last()) else {
+        return Err(String::from("no fields"));
+    };
+    if curve.len() < 3 {
+        return Err(String::from("a sweep of three fields or more is needed"));
+    }
+    if b0 != 0.0 {
+        return Err(format!(
+            "the sweep starts at {:.6} mT, not at 0 T",
+            b0 * 1e3
+        ));
+    }
+    if y_end == y0 {
+        return Err(format!(
+            "Φ_S at {:.6} mT equals its value at 0 T",
+            b_end * 1e3
+        ));
+    }
+    let half = 0.5 * (y0 + y_end);
+    let side = |y: f64| (y - half) * (y_end - y0);
+    // side(y0) < 0 ≤ side(y_end): a crossing exists.
+    curve
+        .windows(2)
+        .find_map(|w| {
+            let ((b1, y1), (b2, y2)) = (w[0], w[1]);
+            (side(y1) < 0.0 && side(y2) >= 0.0).then(|| b1 + (b2 - b1) * (half - y1) / (y2 - y1))
+        })
+        .ok_or_else(|| String::from("Φ_S does not cross half its change"))
+}
+
+/// The serialised name of a unit variant, such as `triplet-zero`.
+fn serde_name<T: serde::Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(name)) => name,
+        _ => String::from("?"),
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum AllocationArg {
     Uniform,
     Weighted,
@@ -588,6 +974,48 @@ fn device_backend(
 fn estimate_json(e: &Estimate) -> Value {
     let (lo, hi) = e.confidence_interval(0.95);
     json!({"value": e.value, "std_error": e.std_error, "samples": e.samples, "ci95": [lo, hi]})
+}
+
+/// The Bloch vectors of the basis state `bits` (qubit 0 on the right) on
+/// `n` qubits.
+fn basis_state(bits: &str, n: usize) -> Result<Vec<[f64; 3]>> {
+    let bits: Vec<char> = bits.chars().collect();
+    if bits.len() != n {
+        return Err(QsoError::DimensionMismatch {
+            expected: n,
+            actual: bits.len(),
+        });
+    }
+    bits.iter()
+        .rev()
+        .map(|b| match b {
+            '0' => Ok([0.0, 0.0, 1.0]),
+            '1' => Ok([0.0, 0.0, -1.0]),
+            _ => Err(QsoError::invalid(
+                "state",
+                format!("expected a bit string of 0 and 1, found '{b}'"),
+            )),
+        })
+        .collect()
+}
+
+/// The terms of a Pauli operator as `[coefficient, "X0 Z5"]` pairs ("I"
+/// for the identity), in its canonical order.
+fn operator_terms(op: &PauliOperator) -> Vec<(f64, String)> {
+    op.terms()
+        .map(|(c, factors)| {
+            let label = if factors.is_empty() {
+                "I".to_string()
+            } else {
+                factors
+                    .iter()
+                    .map(|(q, p)| format!("{p:?}{q}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            (c, label)
+        })
+        .collect()
 }
 
 fn estimate_text(e: &Estimate) -> String {
@@ -693,6 +1121,184 @@ fn model_hamiltonian(model: &str) -> Result<(PauliSum, usize, f64)> {
             "unknown model '{model}' (use h2, tfim:N,J,H or heisenberg:N,J,DELTA)"
         ))),
     }
+}
+
+/// Arguments of the transport command.
+struct TransportArgs<'a> {
+    start: usize,
+    trap: &'a [usize],
+    kappa: &'a [f64],
+    loss: Option<&'a [f64]>,
+    dephasing: Option<&'a [f64]>,
+    energies: Option<&'a [f64]>,
+    gamma: f64,
+    generator: GeneratorArg,
+    scan: Option<&'a [f64]>,
+    best_rate: Option<&'a [f64]>,
+    dark_tolerance: f64,
+}
+
+/// One value for every entry (`what`), or one per entry.
+fn per_entry(name: &'static str, values: &[f64], n: usize, what: &str) -> Result<Vec<f64>> {
+    match values.len() {
+        1 => Ok(vec![values[0]; n]),
+        k if k == n => Ok(values.to_vec()),
+        k => Err(QsoError::invalid(
+            name,
+            format!("give one value for every {what} or one per {what} ({n}), not {k}"),
+        )),
+    }
+}
+
+/// A probability for the text output: exact zeros as `0`.
+fn weight(x: f64) -> String {
+    if x == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{x:.6}")
+    }
+}
+
+fn arrival_text(arrival: Option<f64>) -> String {
+    arrival.map_or("not resolved".to_string(), |t| format!("{t:.6}"))
+}
+
+/// The transport command: one dense transport calculation, and optionally
+/// a scan over and the best of a uniform dephasing rate added to every
+/// node.
+fn transport(g: &Graph, a: &TransportArgs) -> Result<(Value, String)> {
+    let n = g.num_nodes();
+    let kappa = per_entry("kappa", a.kappa, a.trap.len(), "trap")?;
+    let traps: Vec<(usize, f64)> = a.trap.iter().copied().zip(kappa).collect();
+    let mut walk = DephasingWalk::new(g, a.generator.into(), a.gamma, 0.0)?.with_traps(&traps)?;
+    if let Some(e) = a.energies {
+        walk = walk.with_site_energies(e)?;
+    }
+    if let Some(l) = a.loss {
+        walk = walk.with_losses(&per_entry("loss", l, n, "node")?)?;
+    }
+    if let Some(d) = a.dephasing {
+        walk = walk.with_node_dephasing(&per_entry("dephasing", d, n, "node")?)?;
+    }
+    let mut options = TransportOptions::default();
+    options.dark_tolerance = a.dark_tolerance;
+    let range = match a.best_rate {
+        None => None,
+        Some(&[low, high]) => Some((low, high)),
+        Some(other) => {
+            return Err(QsoError::invalid(
+                "best-rate",
+                format!("give LOW,HIGH, not {} values", other.len()),
+            ));
+        }
+    };
+    let r = walk.transport(a.start, &options)?;
+    let scan = match a.scan {
+        Some(rates) => Some(walk.dephasing_scan(a.start, rates, &options)?),
+        None => None,
+    };
+    let best = match range {
+        Some((low, high)) => Some(walk.optimal_dephasing(a.start, low, high, &options)?),
+        None => None,
+    };
+
+    let nodes = a
+        .trap
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let plural = if a.trap.len() == 1 { "" } else { "s" };
+    let mut text = format!(
+        "transport from node {} to trap{plural} {nodes} on {}:\n  efficiency {:.6} (lost {}, never absorbed {})",
+        a.start,
+        g.name(),
+        r.efficiency,
+        weight(r.lost),
+        weight(r.dark)
+    );
+    if a.trap.len() > 1 {
+        let each = traps
+            .iter()
+            .zip(&r.trapped)
+            .map(|(&(t, _), p)| format!("{} at node {t}", weight(*p)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!("\n  trapped {each}"));
+    }
+    text.push_str(&format!(
+        "\n  mean arrival time {}",
+        arrival_text(r.arrival_time)
+    ));
+    let slowest = r
+        .slowest_decay
+        .map_or(String::new(), |s| format!(", slowest decay {s:.6}"));
+    text.push_str(&format!(
+        "\n  [bright dimension {}{slowest}, condition {:.2e}, error {:.1e}]",
+        r.dimension, r.condition, r.error
+    ));
+    if let Some(results) = &scan {
+        text.push_str("\ndephasing rate added to every node:");
+        for s in results {
+            text.push_str(&format!(
+                "\n  rate {}: efficiency {:.6}, arrival {}, lost {}, never absorbed {}",
+                s.added_dephasing,
+                s.efficiency,
+                arrival_text(s.arrival_time),
+                weight(s.lost),
+                weight(s.dark)
+            ));
+        }
+    }
+    if let Some(b) = &best {
+        let edge = if b.interior {
+            ""
+        } else {
+            " (at an end of the range, or the efficiency is flat)"
+        };
+        // With dephasing of its own the rate found is on top of it.
+        let label = if walk.node_dephasing().iter().any(|&g| g > 0.0) {
+            "best added rate"
+        } else {
+            "best rate"
+        };
+        text.push_str(&format!(
+            "\n{label} {:.6}{edge}: efficiency {:.6}, arrival {}",
+            b.rate,
+            b.result.efficiency,
+            arrival_text(b.result.arrival_time)
+        ));
+    }
+
+    let generator = match a.generator {
+        GeneratorArg::Adjacency => "adjacency",
+        GeneratorArg::Laplacian => "laplacian",
+    };
+    let scan = scan.map(|results| {
+        results
+            .iter()
+            .map(|s| {
+                json!({"rate": s.added_dephasing, "efficiency": s.efficiency,
+                       "arrival_time": s.arrival_time, "lost": s.lost, "dark": s.dark,
+                       "error": s.error})
+            })
+            .collect::<Vec<_>>()
+    });
+    let best = best.map(|b| {
+        json!({"rate": b.rate, "interior": b.interior, "evaluations": b.evaluations,
+               "efficiency": b.result.efficiency, "arrival_time": b.result.arrival_time,
+               "lost": b.result.lost, "dark": b.result.dark, "error": b.result.error})
+    });
+    Ok((
+        json!({"graph": g.name(), "nodes": n, "generator": generator, "gamma": a.gamma,
+               "start": a.start, "traps": traps, "site_energies": walk.site_energies(),
+               "losses": walk.losses(), "dephasing": walk.node_dephasing(),
+               "efficiency": r.efficiency, "arrival_time": r.arrival_time,
+               "trapped": r.trapped, "lost": r.lost, "dark": r.dark, "dimension": r.dimension,
+               "slowest_decay": r.slowest_decay, "condition": r.condition, "error": r.error,
+               "solves": r.solves, "scan": scan, "best": best}),
+        text,
+    ))
 }
 
 fn run(cli: &Cli) -> Result<(Value, String)> {
@@ -945,13 +1551,22 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
             time,
             gamma,
             generator,
+            energies,
         } => {
             let g = graph(spec)?;
-            let walk = ContinuousWalk::new(&g, (*generator).into(), *gamma)?;
+            let mut walk = ContinuousWalk::new(&g, (*generator).into(), *gamma)?;
+            if let Some(e) = energies {
+                walk = walk.with_site_energies(e)?;
+            }
             let p = walk.probabilities(*start, *time)?;
             let limit = walk.limiting_distribution(*start).ok();
+            let with = if energies.is_some() {
+                " with site energies"
+            } else {
+                ""
+            };
             let mut text = format!(
-                "P(node, t={time}) from node {start} on {}:\n  {}",
+                "P(node, t={time}) from node {start} on {}{with}:\n  {}",
                 g.name(),
                 vector(&p)
             );
@@ -959,10 +1574,40 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                 text.push_str(&format!("\nlimiting distribution:\n  {}", vector(l)));
             }
             Ok((
-                json!({"graph": g.name(), "time": time, "probabilities": p, "limiting_distribution": limit}),
+                json!({"graph": g.name(), "time": time, "site_energies": walk.site_energies(),
+                       "probabilities": p, "limiting_distribution": limit}),
                 text,
             ))
         }
+        Command::Transport {
+            graph: spec,
+            start,
+            trap,
+            kappa,
+            loss,
+            dephasing,
+            energies,
+            gamma,
+            generator,
+            scan,
+            best_rate,
+            dark_tolerance,
+        } => transport(
+            &graph(spec)?,
+            &TransportArgs {
+                start: *start,
+                trap,
+                kappa,
+                loss: loss.as_deref(),
+                dephasing: dephasing.as_deref(),
+                energies: energies.as_deref(),
+                gamma: *gamma,
+                generator: *generator,
+                scan: scan.as_deref(),
+                best_rate: best_rate.as_deref(),
+                dark_tolerance: *dark_tolerance,
+            },
+        ),
         Command::Particles {
             graph: spec,
             particles,
@@ -1375,13 +2020,23 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
             frozen,
             active,
             fci,
+            mp2,
+            ccsd,
+            ccsd_t,
             fcidump,
             max_iterations,
         } => {
-            if (*frozen > 0 || active.is_some()) && !*fci && fcidump.is_none() {
+            let correlated = *mp2 || *ccsd || *ccsd_t;
+            if active.is_some() && !*fci && fcidump.is_none() {
+                return Err(QsoError::invalid(
+                    "active",
+                    "--active chooses the space of --fci or --fcidump",
+                ));
+            }
+            if *frozen > 0 && !*fci && fcidump.is_none() && !correlated {
                 return Err(QsoError::invalid(
                     "frozen",
-                    "--frozen and --active choose the space of --fci or --fcidump",
+                    "--frozen applies to --fci, --fcidump, --mp2, --ccsd and --ccsd-t",
                 ));
             }
             let mol = Molecule::from_atoms(atoms, *charge, *multiplicity)?;
@@ -1431,6 +2086,49 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                     hf.s_squared()
                 ),
             ];
+            let mut mp2_json = Value::Null;
+            if *mp2 {
+                let r = metatron_qso::chemistry::mp2(&hf, &ints, *frozen)?;
+                lines.push(format!(
+                    "MP2   {:.10}  (correlation {:.10}: same spin {:.10}, opposite spin {:.10})",
+                    r.energy, r.correlation, r.same_spin, r.opposite_spin
+                ));
+                mp2_json = serde_json::to_value(&r)
+                    .map_err(|e| QsoError::invalid("mp2", e.to_string()))?;
+            }
+            let cc_options = metatron_qso::chemistry::CcOptions::default();
+            let ccsd_line = |r: &metatron_qso::chemistry::Ccsd| {
+                format!(
+                    "CCSD  {:.10}  (correlation {:.10}, {} iterations{}, T1 diagnostic {:.4})",
+                    r.energy,
+                    r.correlation,
+                    r.iterations,
+                    if r.spin_orbitals {
+                        " in spin orbitals"
+                    } else {
+                        ""
+                    },
+                    r.t1_diagnostic
+                )
+            };
+            let mut ccsd_json = Value::Null;
+            let mut ccsd_t_json = Value::Null;
+            if *ccsd_t {
+                let r = metatron_qso::chemistry::ccsd_t(&hf, &ints, *frozen, &cc_options)?;
+                lines.push(ccsd_line(&r.ccsd));
+                lines.push(format!(
+                    "CCSD(T)   {:.10}  (triples {:.10})",
+                    r.energy, r.triples
+                ));
+                ccsd_json = serde_json::to_value(&r.ccsd)
+                    .map_err(|e| QsoError::invalid("ccsd", e.to_string()))?;
+                ccsd_t_json = json!({"energy": r.energy, "triples": r.triples});
+            } else if *ccsd {
+                let r = metatron_qso::chemistry::ccsd(&hf, &ints, *frozen, &cc_options)?;
+                lines.push(ccsd_line(&r));
+                ccsd_json = serde_json::to_value(&r)
+                    .map_err(|e| QsoError::invalid("ccsd", e.to_string()))?;
+            }
             let mut fci_energy = Value::Null;
             if *fci || fcidump.is_some() {
                 let mo = hf.molecular_integrals(&ints, *frozen, *active)?;
@@ -1466,6 +2164,9 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                     "s_squared": hf.s_squared(),
                     "orbital_energies": hf.orbital_energies,
                     "fci": fci_energy,
+                    "mp2": mp2_json,
+                    "ccsd": ccsd_json,
+                    "ccsd_t": ccsd_t_json,
                 }),
                 lines.join("\n"),
             ))
@@ -1596,19 +2297,70 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
             circuit_distance,
             max_seconds,
             symmetry,
+            window,
+            commit,
+            parallel,
+            buffer,
+            erasure_share,
         } => {
-            let kind = match decoder {
-                DecoderArg::UnionFind => qec::DecoderChoice::UnionFind,
-                DecoderArg::Matching => qec::DecoderChoice::Matching,
-                DecoderArg::CorrelatedMatching => qec::DecoderChoice::CorrelatedMatching,
-                DecoderArg::Bposd => qec::DecoderChoice::BpOsd,
+            if commit.is_some() && window.is_none() && !*parallel {
+                return Err(QsoError::invalid(
+                    "commit",
+                    "--commit applies to --window or --parallel",
+                ));
+            }
+            let sizes = window.map(|w| (w, commit.unwrap_or(qec::WindowOptions::new(w).commit)));
+            let halves = parallel.then(|| {
+                let c = commit.expect("clap requires --commit with --parallel");
+                (c, buffer.unwrap_or(c))
+            });
+            let kind = match (decoder, sizes, halves) {
+                (DecoderArg::Matching, None, Some((commit, buffer))) => {
+                    qec::DecoderChoice::ParallelWindowMatching { commit, buffer }
+                }
+                (DecoderArg::Bposd, None, Some((commit, buffer))) => {
+                    qec::DecoderChoice::ParallelWindowBpOsd { commit, buffer }
+                }
+                (_, None, Some(_)) => {
+                    return Err(QsoError::invalid(
+                        "parallel",
+                        "parallel windows take the matching or bposd decoder",
+                    ));
+                }
+                (DecoderArg::UnionFind, None, None) => qec::DecoderChoice::UnionFind,
+                (DecoderArg::Matching, None, None) => qec::DecoderChoice::Matching,
+                (DecoderArg::CorrelatedMatching, None, None) => {
+                    qec::DecoderChoice::CorrelatedMatching
+                }
+                (DecoderArg::Bposd, None, None) => qec::DecoderChoice::BpOsd,
+                (DecoderArg::Matching, Some((window, commit)), _) => {
+                    qec::DecoderChoice::WindowMatching { window, commit }
+                }
+                (DecoderArg::Bposd, Some((window, commit)), _) => {
+                    qec::DecoderChoice::WindowBpOsd { window, commit }
+                }
+                (_, Some(_), _) => {
+                    return Err(QsoError::invalid(
+                        "window",
+                        "windows take the matching or bposd decoder",
+                    ));
+                }
             };
-            let decoder_name = match decoder {
+            let mut decoder_name = match decoder {
                 DecoderArg::UnionFind => "union-find",
                 DecoderArg::Matching => "matching",
                 DecoderArg::CorrelatedMatching => "correlated matching",
                 DecoderArg::Bposd => "BP+OSD",
-            };
+            }
+            .to_string();
+            if let Some((w, c)) = sizes {
+                decoder_name = format!("{decoder_name} in windows of {w} rounds committing {c}");
+            }
+            if let Some((c, b)) = halves {
+                decoder_name = format!(
+                    "{decoder_name} in parallel windows committing {c} rounds with buffers of {b}"
+                );
+            }
             let css_schedule = match schedule.as_str() {
                 "greedy" => qec::CssSchedule::Greedy,
                 "bicycle" => qec::CssSchedule::Bicycle,
@@ -1640,13 +2392,32 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                     "schedules are for the colour and bicycle codes",
                 ));
             }
+            // Refused before any shot: the circuit distance does not count
+            // heralded operations yet.
+            let refuse_heralded = |c: &Experiment| -> Result<()> {
+                if *circuit_distance && c.heralded() {
+                    return Err(QsoError::invalid(
+                        "circuit_distance",
+                        "the circuit distance does not take heralded operations yet",
+                    ));
+                }
+                Ok(())
+            };
+            // The decoder's name, and whether it conditions on heralds.
+            let named = |heralds: usize| -> String {
+                if heralds > 0 {
+                    format!("{decoder_name} with heralds")
+                } else {
+                    decoder_name.clone()
+                }
+            };
             // The circuit distance (or bounds on it), as JSON and text.
-            let bound = |c: &qec::DetectorCircuit| -> Result<(serde_json::Value, String)> {
+            let bound = |c: &Experiment| -> Result<(serde_json::Value, String)> {
                 if !*circuit_distance {
                     return Ok((serde_json::Value::Null, String::new()));
                 }
                 let r = qec::exact_circuit_distance(
-                    &qec::detector_error_model(c, false)?,
+                    &c.model()?,
                     &qec::ExactDistanceOptions::default()
                         .with_max_seconds(*max_seconds)
                         .with_symmetry(*symmetry),
@@ -1673,11 +2444,19 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                 let text = std::fs::read_to_string(path).map_err(|e| {
                     QsoError::invalid("circuit", format!("{}: {e}", path.display()))
                 })?;
-                let circuit = qec::DetectorCircuit::from_stim(&text)?;
-                let rate = qec::logical_error_rate_using(&circuit, *shots, *seed, kind)?;
+                // A file too long to expand keeps its REPEAT blocks.
+                let circuit = match qec::DetectorCircuit::from_stim(&text) {
+                    Ok(c) => Experiment::Flat(c),
+                    Err(e) => match qec::RepeatedCircuit::from_stim(&text) {
+                        Ok(c) => Experiment::Repeated(c),
+                        Err(_) => return Err(e),
+                    },
+                };
+                refuse_heralded(&circuit)?;
+                let (rate, heralds) = circuit.rate(*shots, *seed, kind)?;
                 let (distance_json, distance_text) = bound(&circuit)?;
                 let line = format!(
-                    "{}: {} qubits, {} detectors, {} observables; logical error rate {:.3e} ± {:.1e} ({} of {} shots, {decoder_name}){distance_text}",
+                    "{}: {} qubits, {} detectors, {} observables; logical error rate {:.3e} ± {:.1e} ({} of {} shots, {}){distance_text}",
                     path.display(),
                     circuit.n_qubits(),
                     circuit.n_detectors(),
@@ -1685,7 +2464,8 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                     rate.rate,
                     rate.standard_error,
                     rate.errors,
-                    rate.shots
+                    rate.shots,
+                    named(heralds)
                 );
                 return Ok((
                     json!({
@@ -1696,6 +2476,8 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                         "decoder": kind,
                         "logical_error_rate": rate,
                         "circuit_distance": distance_json,
+                        "erasure_share": serde_json::Value::Null,
+                        "herald_detectors": heralds,
                     }),
                     line,
                 ));
@@ -1708,7 +2490,8 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                 std::collections::HashMap::new();
             for &prob in p {
                 for &d in distance {
-                    let noise = qec::CircuitNoise::uniform(prob);
+                    let noise =
+                        qec::ErasureNoise::new(qec::CircuitNoise::uniform(prob), *erasure_share)?;
                     // The bicycle codes are named by their qubits.
                     let (bicycle, code_distance) = match code {
                         CodeArg::Bb => {
@@ -1718,25 +2501,57 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                         _ => (None, d),
                     };
                     let r = rounds.unwrap_or(code_distance);
-                    let circuit = match code {
-                        CodeArg::Surface => {
-                            qec::surface_code_memory_with(d, r, &noise, memory_basis)?
-                        }
-                        CodeArg::Repetition => qec::repetition_code_memory(d, r, &noise)?,
-                        CodeArg::Color => qec::css_code_memory_with(
-                            &qec::CssCode::color_code(d)?,
-                            r,
-                            &noise,
-                            memory_basis,
-                            css_schedule,
-                        )?,
-                        CodeArg::Bb => qec::css_code_memory_with(
-                            bicycle.as_ref().expect("built above"),
-                            r,
-                            &noise,
-                            memory_basis,
-                            css_schedule,
-                        )?,
+                    // Beyond the rounds a flat circuit holds, the rounds
+                    // are one repeated block.
+                    let circuit = if r <= qec::codes::MAX_ROUNDS {
+                        Experiment::Flat(match code {
+                            CodeArg::Surface => {
+                                qec::surface_code_memory_erasure(d, r, &noise, memory_basis)?
+                            }
+                            CodeArg::Repetition => {
+                                qec::repetition_code_memory_erasure(d, r, &noise)?
+                            }
+                            CodeArg::Color => qec::css_code_memory_erasure(
+                                &qec::CssCode::color_code(d)?,
+                                r,
+                                &noise,
+                                memory_basis,
+                                css_schedule,
+                            )?,
+                            CodeArg::Bb => qec::css_code_memory_erasure(
+                                bicycle.as_ref().expect("built above"),
+                                r,
+                                &noise,
+                                memory_basis,
+                                css_schedule,
+                            )?,
+                        })
+                    } else {
+                        Experiment::Repeated(match code {
+                            CodeArg::Surface => qec::surface_code_memory_erasure_repeated(
+                                d,
+                                r,
+                                &noise,
+                                memory_basis,
+                            )?,
+                            CodeArg::Repetition => {
+                                qec::repetition_code_memory_erasure_repeated(d, r, &noise)?
+                            }
+                            CodeArg::Color => qec::css_code_memory_erasure_repeated(
+                                &qec::CssCode::color_code(d)?,
+                                r,
+                                &noise,
+                                memory_basis,
+                                css_schedule,
+                            )?,
+                            CodeArg::Bb => qec::css_code_memory_erasure_repeated(
+                                bicycle.as_ref().expect("built above"),
+                                r,
+                                &noise,
+                                memory_basis,
+                                css_schedule,
+                            )?,
+                        })
                     };
                     let label = match &bicycle {
                         Some(c) => format!("[[{}, {}, {code_distance}]]", c.n(), c.k()),
@@ -1747,7 +2562,8 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                             QsoError::invalid("stim", format!("{}: {e}", path.display()))
                         })?;
                     }
-                    let rate = qec::logical_error_rate_using(&circuit, *shots, *seed, kind)?;
+                    refuse_heralded(&circuit)?;
+                    let (rate, heralds) = circuit.rate(*shots, *seed, kind)?;
                     let (distance_json, distance_text) = match distances.get(&d) {
                         Some(known) if prob > 0.0 => known.clone(),
                         _ => {
@@ -1758,15 +2574,21 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                             computed
                         }
                     };
+                    // The text names the share only when it is not 0.
+                    let share = if *erasure_share > 0.0 {
+                        format!(", erasure share {erasure_share}")
+                    } else {
+                        String::new()
+                    };
                     lines.push(format!(
-                        "p = {prob}, {label}, {r} rounds: {} qubits, {} detectors; logical error rate {:.3e} ± {:.1e} ({} of {} shots, {}){distance_text}",
+                        "p = {prob}, {label}, {r} rounds{share}: {} qubits, {} detectors; logical error rate {:.3e} ± {:.1e} ({} of {} shots, {}){distance_text}",
                         circuit.n_qubits(),
                         circuit.n_detectors(),
                         rate.rate,
                         rate.standard_error,
                         rate.errors,
                         rate.shots,
-                        decoder_name
+                        named(heralds)
                     ));
                     rows.push(json!({
                         "p": prob,
@@ -1779,6 +2601,8 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                         "schedule": css_schedule,
                         "logical_error_rate": rate,
                         "circuit_distance": distance_json,
+                        "erasure_share": erasure_share,
+                        "herald_detectors": heralds,
                     }));
                 }
             }
@@ -1892,6 +2716,132 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                 text,
             ))
         }
+        Command::RadicalPair {
+            system,
+            rates,
+            recombination,
+            birth,
+            fields,
+            cidnp,
+        } => {
+            let sys = SpinSystem::from_json(&read_text(system)?)?;
+            let [ks, kt, ke] = rates[..] else {
+                return Err(QsoError::invalid(
+                    "rates",
+                    format!("expected three rates KS,KT,KE, found {}", rates.len()),
+                ));
+            };
+            let pair = RadicalPair::new(sys)?
+                .with_rates(ks, kt, ke)?
+                .with_recombination((*recombination).into());
+            let fields = match fields {
+                Some(spec) => pair_fields(spec)?,
+                None => vec![pair.system().field()],
+            };
+            let birth: Birth = (*birth).into();
+            let yields = pair.field_effect(birth, &fields)?;
+            let spins = pair.system().spins();
+            let electrons: Vec<Value> = pair
+                .electrons()
+                .iter()
+                .map(|&e| json!({"spin": e, "g": FREE_ELECTRON_G * (1.0 + spins[e].shift * 1e-6)}))
+                .collect();
+            let nuclei = pair.nuclei();
+            let mut text = format!(
+                "radical pair: electrons {} and {} ({:?} frame), {} nuclei",
+                pair.electrons()[0],
+                pair.electrons()[1],
+                pair.system().frame(),
+                nuclei.len()
+            );
+            for &e in &pair.electrons() {
+                text.push_str(&format!(
+                    "\n  spin {e}: electron, g {:.6}",
+                    FREE_ELECTRON_G * (1.0 + spins[e].shift * 1e-6)
+                ));
+            }
+            for &n in &nuclei {
+                text.push_str(&format!("\n  spin {n}: {}", spins[n].isotope.name()));
+            }
+            text.push_str(&format!(
+                "\nrates (s⁻¹): k_S {ks:.4e}, k_T {kt:.4e}, k_E {ke:.4e}; {} recombination; born {}",
+                serde_name(&pair.recombination()),
+                serde_name(&birth)
+            ));
+            text.push_str(&format!(
+                "\n  {:>12}  {:>12}  {:>12}  {:>12}",
+                "B (mT)", "Φ_S", "Φ_T", "Φ_E"
+            ));
+            for y in &yields {
+                text.push_str(&format!(
+                    "\n  {:>12.6}  {:>12.9}  {:>12.9}  {:>12.9}",
+                    y.field * 1e3,
+                    y.singlet,
+                    y.triplet,
+                    y.escape
+                ));
+            }
+            let mut sweep = Value::Null;
+            if yields.len() > 1 {
+                let mut curve: Vec<(f64, f64)> =
+                    yields.iter().map(|y| (y.field, y.singlet)).collect();
+                curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let lowest = curve.iter().min_by(|a, b| a.1.total_cmp(&b.1));
+                let highest = curve.iter().max_by(|a, b| a.1.total_cmp(&b.1));
+                if let (Some(lo), Some(hi)) = (lowest, highest) {
+                    text.push_str(&format!(
+                        "\nΦ_S lowest {:.9} at {:.6} mT, highest {:.9} at {:.6} mT",
+                        lo.1,
+                        lo.0 * 1e3,
+                        hi.1,
+                        hi.0 * 1e3
+                    ));
+                }
+                let b_end = curve.last().map_or(0.0, |c| c.0);
+                let half = half_effect_field(&curve);
+                match &half {
+                    Ok(b) => text.push_str(&format!(
+                        "\nhalf-effect field B½ {:.6} mT (half the change of Φ_S from 0 to {:.6} mT)",
+                        b * 1e3,
+                        b_end * 1e3
+                    )),
+                    Err(why) => text.push_str(&format!("\nhalf-effect field B½: none ({why})")),
+                }
+                sweep = json!({
+                    "singlet_lowest": lowest.map(|lo| json!({"field": lo.0, "singlet": lo.1})),
+                    "singlet_highest": highest.map(|hi| json!({"field": hi.0, "singlet": hi.1})),
+                    "half_effect_field": half.ok(),
+                    "half_effect_reference": b_end,
+                });
+            }
+            if *cidnp {
+                text.push_str(
+                    "\nCIDNP: ⟨I_z⟩ per pair born in the singlet, triplet and escape products",
+                );
+                for y in &yields {
+                    text.push_str(&format!("\n  B {:.6} mT", y.field * 1e3));
+                    for (&n, p) in nuclei.iter().zip(&y.cidnp) {
+                        text.push_str(&format!(
+                            "\n    spin {n} ({}): {:+.6e} {:+.6e} {:+.6e}",
+                            spins[n].isotope.name(),
+                            p[0],
+                            p[1],
+                            p[2]
+                        ));
+                    }
+                }
+            }
+            let nuclei_json: Vec<Value> = nuclei
+                .iter()
+                .map(|&n| json!({"spin": n, "isotope": spins[n].isotope.name()}))
+                .collect();
+            Ok((
+                json!({"electrons": electrons, "nuclei": nuclei_json,
+                       "rates": [ks, kt, ke], "recombination": pair.recombination(),
+                       "birth": birth, "yields": yields, "sweep": sweep}),
+                text,
+            ))
+        }
         Command::Trotter {
             hamiltonian,
             qubits,
@@ -1899,6 +2849,7 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
             steps,
             order,
             output,
+            epsilon,
         } => {
             let h: PauliSum = hamiltonian.parse()?;
             let n = qubits.unwrap_or(h.min_qubits().max(1));
@@ -1932,12 +2883,23 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                 std::fs::write(path, to_qasm2(&c, &[], false)?)
                     .map_err(|e| QsoError::invalid("output", format!("{}: {e}", path.display())))?;
             }
+            let needed = epsilon
+                .map(|e| trotter_steps(&h, *time, e, *order))
+                .transpose()?;
             let text = format!(
-                "order {order}, {steps} steps, t = {time}: {} gates, depth {}, error bound {bound:.3e}{}",
+                "order {order}, {steps} steps, t = {time}: {} gates, depth {}, error bound {bound:.3e} \
+                 (averaged over states {:.3e}){}{}",
                 c.len(),
                 c.depth(),
+                bounds.average,
                 actual.map_or(String::new(), |a| format!(
                     ", largest column error {a:.3e} (a lower bound on ‖U − exp(−iHt)‖)"
+                )),
+                needed.map_or(String::new(), |r| format!(
+                    "; error {:e} needs {} steps ({} averaged over states)",
+                    epsilon.unwrap_or_default(),
+                    r.worst,
+                    r.average
                 ))
             );
             Ok((
@@ -1951,8 +2913,11 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                         "nested": bounds.nested.is_finite().then_some(bounds.nested),
                         "stages": bounds.stages.is_finite().then_some(bounds.stages),
                         "taylor": bounds.taylor.is_finite().then_some(bounds.taylor),
+                        "commutators": bounds.commutators.is_finite().then_some(bounds.commutators),
+                        "average": bounds.average,
                     },
-                    "column_error": actual
+                    "column_error": actual,
+                    "steps_needed": needed.map(|r| json!({"worst": r.worst, "average": r.average})),
                 }),
                 text,
             ))
@@ -2056,6 +3021,61 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                 ));
             }
             Ok((value, text))
+        }
+        Command::Propagate {
+            file,
+            observable,
+            device,
+            state,
+            min_coefficient,
+            max_weight,
+            max_terms,
+            operator,
+        } => {
+            let circuit = program_circuit(&Program::from_qasm(&read_text(file)?)?)?;
+            let n = circuit.n_qubits();
+            let obs = PauliOperator::parse(n, observable)?;
+            let layers = match device {
+                Some(path) => device_layers(&circuit, &[], &device_from_json(&read_text(path)?)?)?,
+                None => vec![Layer::gates(circuit)],
+            };
+            let bloch = state.as_deref().map(|s| basis_state(s, n)).transpose()?;
+            let mut options = PropagationOptions::default()
+                .with_min_coefficient(*min_coefficient)
+                .with_max_terms(*max_terms)
+                .with_operator(*operator);
+            if let Some(w) = max_weight {
+                options = options.with_max_weight(*w);
+            }
+            let r = propagate(&layers, &obs, bloch.as_deref(), &options)?;
+            let terms = r.operator.as_ref().map(operator_terms);
+            let mut text = format!(
+                "<O> = {:.12} (truncation bound {:.3e})\n{n} qubits, {} layer{}; {} strings at \
+                 the start, at most {} held, {} dropped",
+                r.value,
+                r.truncation_bound,
+                layers.len(),
+                if layers.len() == 1 { "" } else { "s" },
+                r.terms,
+                r.peak_terms,
+                r.dropped_terms
+            );
+            if let Some(terms) = &terms {
+                text.push_str("\noperator at the start:");
+                for (c, label) in terms.iter().take(16) {
+                    text.push_str(&format!("\n  {c:+.12}  {label}"));
+                }
+                if terms.len() > 16 {
+                    text.push_str(&format!("\n  … {} more", terms.len() - 16));
+                }
+            }
+            Ok((
+                json!({"qubits": n, "layers": layers.len(), "value": r.value,
+                       "truncation_bound": r.truncation_bound, "terms": r.terms,
+                       "peak_terms": r.peak_terms, "dropped_terms": r.dropped_terms,
+                       "operator": terms}),
+                text,
+            ))
         }
     }
 }

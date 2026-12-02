@@ -2,16 +2,21 @@
 
 use std::fmt::Write;
 
-use super::circuit::{DetectorCircuit, MAX_QEC_OPERATIONS, MAX_QEC_QUBITS, Noise, QecOp};
+use super::circuit::{
+    CircuitStep, DetectorCircuit, ExtendedOp, MAX_QEC_OPERATIONS, MAX_QEC_QUBITS, Noise, QecOp,
+    check_extended,
+};
 use crate::error::{QsoError, Result};
 use crate::quantum::{GateKind, Instruction, Param};
 use crate::stabilizer::{CliffordTarget, apply_clifford};
 
-/// Writes each Clifford gate as Stim's H, S, S_DAG, X, Y, Z, CX and SWAP.
-struct Writer<'a>(&'a mut String);
+/// Writes each Clifford gate as Stim's H, S, S_DAG, X, Y, Z, CX and SWAP,
+/// each line after the indentation.
+struct Writer<'a>(&'a mut String, &'a str);
 
 impl Writer<'_> {
     fn line(&mut self, gate: &str, qubits: &[usize]) {
+        self.0.push_str(self.1);
         self.0.push_str(gate);
         for q in qubits {
             let _ = write!(self.0, " {q}");
@@ -54,11 +59,78 @@ impl CliffordTarget for Writer<'_> {
     }
 }
 
-fn records(out: &mut String, recs: &[usize], measured: usize) {
-    for &r in recs {
-        let _ = write!(out, " rec[-{}]", measured - r);
+fn records(out: &mut String, lookbacks: impl Iterator<Item = usize>) {
+    for k in lookbacks {
+        let _ = write!(out, " rec[-{k}]");
     }
     out.push('\n');
+}
+
+/// One operation in Stim's format after `indent`, its records given as
+/// lookbacks by `lookback`.
+pub(super) fn write_op(
+    out: &mut String,
+    op: &QecOp,
+    indent: &str,
+    lookback: &dyn Fn(usize) -> usize,
+) -> Result<()> {
+    match op {
+        QecOp::Gate(inst) => apply_clifford(&mut Writer(out, indent), inst, &[])?,
+        QecOp::Measure { qubit, flip } => {
+            if *flip > 0.0 {
+                let _ = writeln!(out, "{indent}M({flip:?}) {qubit}");
+            } else {
+                let _ = writeln!(out, "{indent}M {qubit}");
+            }
+        }
+        QecOp::Reset { qubit } => {
+            let _ = writeln!(out, "{indent}R {qubit}");
+        }
+        QecOp::Noise { noise, qubits } => {
+            let name = match noise {
+                Noise::XError(_) => "X_ERROR",
+                Noise::YError(_) => "Y_ERROR",
+                Noise::ZError(_) => "Z_ERROR",
+                Noise::Depolarize1(_) => "DEPOLARIZE1",
+                Noise::Depolarize2(_) => "DEPOLARIZE2",
+            };
+            Writer(out, indent).line(&format!("{name}({:?})", noise.probability()), qubits);
+        }
+        QecOp::Detector { records: recs } => {
+            out.push_str(indent);
+            out.push_str("DETECTOR");
+            records(out, recs.iter().map(|&r| lookback(r)));
+        }
+        QecOp::Observable {
+            index,
+            records: recs,
+        } => {
+            let _ = write!(out, "{indent}OBSERVABLE_INCLUDE({index})");
+            records(out, recs.iter().map(|&r| lookback(r)));
+        }
+    }
+    Ok(())
+}
+
+/// One extended operation in Stim's format after `indent`.
+pub(super) fn write_extended(out: &mut String, op: &ExtendedOp, indent: &str) {
+    match op {
+        ExtendedOp::HeraldedErase {
+            probability,
+            qubits,
+        } => {
+            Writer(out, indent).line(&format!("HERALDED_ERASE({probability:?})"), qubits);
+        }
+        ExtendedOp::HeraldedPauliChannel1 {
+            probabilities: [pi, px, py, pz],
+            qubits,
+        } => {
+            Writer(out, indent).line(
+                &format!("HERALDED_PAULI_CHANNEL_1({pi:?}, {px:?}, {py:?}, {pz:?})"),
+                qubits,
+            );
+        }
+    }
 }
 
 impl DetectorCircuit {
@@ -67,44 +139,22 @@ impl DetectorCircuit {
     /// CX and SWAP; measurement records are relative (`rec[-k]`), as Stim
     /// requires. Probabilities are written exactly, as the shortest
     /// decimal that reads back to the same number (with an exponent for
-    /// very small ones).
+    /// very small ones). Heralded noise is written as `HERALDED_ERASE` and
+    /// `HERALDED_PAULI_CHANNEL_1`.
     pub fn to_stim(&self) -> Result<String> {
         let mut out = String::new();
         let mut measured = 0;
-        for op in self.operations() {
-            match op {
-                QecOp::Gate(inst) => apply_clifford(&mut Writer(&mut out), inst, &[])?,
-                QecOp::Measure { qubit, flip } => {
-                    if *flip > 0.0 {
-                        let _ = writeln!(out, "M({flip:?}) {qubit}");
-                    } else {
-                        let _ = writeln!(out, "M {qubit}");
+        for step in self.steps() {
+            match step {
+                CircuitStep::Qec(op) => {
+                    write_op(&mut out, op, "", &|r| measured - r)?;
+                    if let QecOp::Measure { .. } = op {
+                        measured += 1;
                     }
-                    measured += 1;
                 }
-                QecOp::Reset { qubit } => {
-                    let _ = writeln!(out, "R {qubit}");
-                }
-                QecOp::Noise { noise, qubits } => {
-                    let name = match noise {
-                        Noise::XError(_) => "X_ERROR",
-                        Noise::YError(_) => "Y_ERROR",
-                        Noise::ZError(_) => "Z_ERROR",
-                        Noise::Depolarize1(_) => "DEPOLARIZE1",
-                        Noise::Depolarize2(_) => "DEPOLARIZE2",
-                    };
-                    Writer(&mut out).line(&format!("{name}({:?})", noise.probability()), qubits);
-                }
-                QecOp::Detector { records: recs } => {
-                    out.push_str("DETECTOR");
-                    records(&mut out, recs, measured);
-                }
-                QecOp::Observable {
-                    index,
-                    records: recs,
-                } => {
-                    let _ = write!(out, "OBSERVABLE_INCLUDE({index})");
-                    records(&mut out, recs, measured);
+                CircuitStep::Extended(op) => {
+                    write_extended(&mut out, op, "");
+                    measured += op.n_records();
                 }
             }
         }
@@ -146,7 +196,7 @@ fn parse_error(line: usize, what: impl std::fmt::Display) -> QsoError {
 const IGNORED: [&str; 4] = ["TICK", "QUBIT_COORDS", "SHIFT_COORDS", "I"];
 
 /// Every instruction the importer reads.
-const SUPPORTED: [&str; 41] = [
+const SUPPORTED: [&str; 43] = [
     "TICK",
     "QUBIT_COORDS",
     "SHIFT_COORDS",
@@ -188,6 +238,8 @@ const SUPPORTED: [&str; 41] = [
     "M",
     "MZ",
     "MX",
+    "HERALDED_ERASE",
+    "HERALDED_PAULI_CHANNEL_1",
 ];
 /// The rest of the measurements and resets.
 const SUPPORTED_MEASUREMENTS: [&str; 5] = ["MY", "MR", "MRZ", "MRX", "MRY"];
@@ -350,11 +402,107 @@ fn measure_items(items: &[Item]) -> (u64, Option<usize>) {
     (ops, max)
 }
 
-struct Builder {
-    c: DetectorCircuit,
+/// Where an imported circuit goes: a flat circuit (REPEAT blocks
+/// expanded) or one that keeps its blocks.
+pub(super) trait Sink {
+    fn gate(&mut self, inst: Instruction) -> Result<()>;
+    fn measure(&mut self, qubit: usize, flip: f64) -> Result<()>;
+    fn reset(&mut self, qubit: usize) -> Result<()>;
+    fn noise(&mut self, noise: Noise, qubits: &[usize]) -> Result<()>;
+    /// An extended operation (checked by the sink).
+    fn extended(&mut self, op: ExtendedOp) -> Result<()>;
+    /// A detector on the measurements `lookbacks` back (1: the last).
+    fn detector(&mut self, lookbacks: &[usize]) -> Result<()>;
+    fn observable(&mut self, index: usize, lookbacks: &[usize]) -> Result<()>;
+    /// Measurements so far (in the first iteration of open blocks).
+    fn measured(&self) -> usize;
+    /// Opens a block of `count` iterations, if the sink keeps blocks.
+    fn begin_repeat(&mut self, count: u64) -> Result<bool>;
+    fn end_repeat(&mut self) -> Result<()>;
 }
 
-impl Builder {
+impl Sink for DetectorCircuit {
+    fn gate(&mut self, inst: Instruction) -> Result<()> {
+        DetectorCircuit::gate(self, inst).map(|_| ())
+    }
+
+    fn measure(&mut self, qubit: usize, flip: f64) -> Result<()> {
+        DetectorCircuit::measure(self, qubit, flip).map(|_| ())
+    }
+
+    fn reset(&mut self, qubit: usize) -> Result<()> {
+        DetectorCircuit::reset(self, qubit).map(|_| ())
+    }
+
+    fn noise(&mut self, noise: Noise, qubits: &[usize]) -> Result<()> {
+        DetectorCircuit::noise(self, noise, qubits).map(|_| ())
+    }
+
+    fn extended(&mut self, op: ExtendedOp) -> Result<()> {
+        check_extended(self.n_qubits(), &op)?;
+        self.push_extended(op).map(|_| ())
+    }
+
+    fn detector(&mut self, lookbacks: &[usize]) -> Result<()> {
+        let m = self.n_measurements();
+        let r: Vec<usize> = lookbacks.iter().map(|&k| m - k).collect();
+        DetectorCircuit::detector(self, &r).map(|_| ())
+    }
+
+    fn observable(&mut self, index: usize, lookbacks: &[usize]) -> Result<()> {
+        let m = self.n_measurements();
+        let r: Vec<usize> = lookbacks.iter().map(|&k| m - k).collect();
+        DetectorCircuit::observable(self, index, &r).map(|_| ())
+    }
+
+    fn measured(&self) -> usize {
+        self.n_measurements()
+    }
+
+    fn begin_repeat(&mut self, _: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn end_repeat(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A parsed Stim circuit: its items, the register it needs and the
+/// operations it expands to (saturating).
+pub(super) struct Parsed {
+    items: Vec<Item>,
+    pub(super) n: usize,
+    pub(super) expanded: u64,
+}
+
+pub(super) fn parse(text: &str) -> Result<Parsed> {
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.to_string()))
+        .peekable();
+    let items = parse_items(&mut lines, 0)?;
+    let (expanded, max) = measure_items(&items);
+    Ok(Parsed {
+        items,
+        n: max.map_or(1, |q| q + 1),
+        expanded,
+    })
+}
+
+/// Emit a parsed circuit into `sink`.
+pub(super) fn emit<S: Sink>(parsed: &Parsed, sink: S) -> Result<S> {
+    let mut b = Builder { c: sink };
+    b.emit(&parsed.items)?;
+    Ok(b.c)
+}
+
+struct Builder<S: Sink> {
+    c: S,
+}
+
+impl<S: Sink> Builder<S> {
     fn gate(
         &mut self,
         kind: GateKind,
@@ -368,16 +516,16 @@ impl Builder {
             controls: control.into_iter().collect(),
             params: angle.into_iter().map(Param::Value).collect(),
             matrix: None,
-        })?;
-        Ok(())
+        })
     }
 
+    /// The lookbacks of record targets (1: the last measurement).
     fn records(&self, targets: &[Target], line: usize) -> Result<Vec<usize>> {
-        let measured = self.c.n_measurements();
+        let measured = self.c.measured();
         targets
             .iter()
             .map(|t| match *t {
-                Target::Record(k) if k <= measured => Ok(measured - k),
+                Target::Record(k) if k <= measured => Ok(k),
                 Target::Record(k) => Err(parse_error(
                     line,
                     format!("rec[-{k}] before {measured} measurements"),
@@ -391,8 +539,13 @@ impl Builder {
         for item in items {
             match item {
                 Item::Repeat { count, body } => {
-                    for _ in 0..*count {
+                    if self.c.begin_repeat(*count)? {
                         self.emit(body)?;
+                        self.c.end_repeat()?;
+                    } else {
+                        for _ in 0..*count {
+                            self.emit(body)?;
+                        }
                     }
                 }
                 Item::Instruction {
@@ -434,6 +587,10 @@ impl Builder {
                 return Ok(());
             }
             _ => {}
+        }
+        if let Some(op) = extended_instruction(name, args, targets, line)? {
+            self.c.extended(op).map_err(fail)?;
+            return Ok(());
         }
         let qubits: Vec<usize> = targets
             .iter()
@@ -508,8 +665,7 @@ impl Builder {
                     controls: vec![],
                     params: vec![],
                     matrix: None,
-                })?;
-                Ok(())
+                })
             })?,
             "X_ERROR" => noise(self, Noise::XError(p))?,
             "Y_ERROR" => noise(self, Noise::YError(p))?,
@@ -563,37 +719,73 @@ impl Builder {
     }
 }
 
+/// The extended operation of a Stim instruction, if it is one: the one
+/// table of the instructions that become [`ExtendedOp`]s. Its arguments
+/// are counted strictly, as Stim counts them; its targets must be qubits
+/// (`!q` reads as `q`, as in every Stim simulator: a herald is never
+/// inverted).
+fn extended_instruction(
+    name: &str,
+    args: &[f64],
+    targets: &[Target],
+    line: usize,
+) -> Result<Option<ExtendedOp>> {
+    let wanted = match name {
+        "HERALDED_ERASE" => 1,
+        "HERALDED_PAULI_CHANNEL_1" => 4,
+        _ => return Ok(None),
+    };
+    if args.len() != wanted {
+        return Err(parse_error(
+            line,
+            if wanted == 1 {
+                format!("{name} takes 1 probability")
+            } else {
+                format!("{name} takes {wanted} probabilities")
+            },
+        ));
+    }
+    let qubits: Vec<usize> = targets
+        .iter()
+        .map(|t| match *t {
+            Target::Qubit(q) => Ok(q),
+            Target::Record(_) => Err(parse_error(line, format!("{name} takes qubit targets"))),
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some(match name {
+        "HERALDED_ERASE" => ExtendedOp::HeraldedErase {
+            probability: args[0],
+            qubits,
+        },
+        _ => ExtendedOp::HeraldedPauliChannel1 {
+            probabilities: [args[0], args[1], args[2], args[3]],
+            qubits,
+        },
+    }))
+}
+
 impl DetectorCircuit {
     /// A circuit in Stim's text format: the Clifford gates H, S, S_DAG,
     /// X, Y, Z, SQRT_X(_DAG), SQRT_Y(_DAG), CX, CY, CZ, XCZ, YCZ and SWAP;
     /// measurements and resets in the X, Y and Z bases (M, MX, MY, R, RX,
     /// RY, MR, MRX, MRY, with an optional flip probability); X_ERROR,
-    /// Y_ERROR, Z_ERROR, DEPOLARIZE1 and DEPOLARIZE2; DETECTOR,
-    /// OBSERVABLE_INCLUDE and REPEAT blocks. TICK and coordinates are
-    /// ignored. The register has as many qubits as the largest target
-    /// needs. Other instructions (feedback, MPP, correlated or heralded
+    /// Y_ERROR, Z_ERROR, DEPOLARIZE1 and DEPOLARIZE2; the heralded errors
+    /// HERALDED_ERASE and HERALDED_PAULI_CHANNEL_1 (see [`ExtendedOp`]);
+    /// DETECTOR, OBSERVABLE_INCLUDE and REPEAT blocks. TICK and
+    /// coordinates are ignored. The register has as many qubits as the
+    /// largest target needs. Other instructions (feedback, MPP, correlated
     /// errors, PAULI_CHANNEL) are an error that names them.
     pub fn from_stim(text: &str) -> Result<DetectorCircuit> {
-        let mut lines = text
-            .lines()
-            .enumerate()
-            .map(|(i, l)| (i + 1, l.to_string()))
-            .peekable();
-        let items = parse_items(&mut lines, 0)?;
-        let (ops, max) = measure_items(&items);
-        if ops > MAX_QEC_OPERATIONS as u64 {
+        let parsed = parse(text)?;
+        if parsed.expanded > MAX_QEC_OPERATIONS as u64 {
             return Err(QsoError::invalid(
                 "circuit",
                 format!(
-                    "the circuit expands to more than {MAX_QEC_OPERATIONS} operations and annotations"
+                    "the circuit expands to more than {MAX_QEC_OPERATIONS} operations and annotations; \
+                     RepeatedCircuit::from_stim keeps its REPEAT blocks"
                 ),
             ));
         }
-        let n = max.map_or(1, |q| q + 1);
-        let mut b = Builder {
-            c: DetectorCircuit::new(n)?,
-        };
-        b.emit(&items)?;
-        Ok(b.c)
+        emit(&parsed, DetectorCircuit::new(parsed.n)?)
     }
 }

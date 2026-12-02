@@ -24,7 +24,24 @@
 //!   [`logical_error_rate_using`]: sample, decode and count;
 //! * [`circuit_distance`] and [`graphlike_distance`]: the fewest errors
 //!   that flip a logical observable undetected;
-//! * [`DetectorCircuit::to_stim`]: export in Stim's text format.
+//! * [`splitting_failure_rate`], [`leading_failures`] and
+//!   [`enumerated_failure_rate`]: logical failure rates far below the
+//!   reach of sampling (splitting), their leading term, and exact
+//!   references for small models;
+//! * [`WindowDecoder`] and [`WindowStream`]: decoding in sliding windows
+//!   of rounds, by matching or BP+OSD, for experiments of thousands of
+//!   rounds and for detection events given round by round, and in
+//!   parallel windows ([`WindowDecoder::parallel`]) on several cores;
+//! * [`RepeatedCircuit`]: circuits that keep their repeated blocks (from
+//!   Stim's `REPEAT` and [`surface_code_memory_repeated`] and its
+//!   siblings), sampled as they run, their error models folded
+//!   ([`logical_error_rate_repeated`]);
+//! * [`DetectorCircuit::to_stim`]: export in Stim's text format;
+//! * heralded errors ([`ExtendedOp`]: Stim's `HERALDED_ERASE` and
+//!   `HERALDED_PAULI_CHANNEL_1`), [`heralded_error_model`], and
+//!   [`ConditionedDecoder`], which conditions its model on the heralds
+//!   that fired, shot by shot ([`HeraldedDecoder`]); erasure-biased
+//!   memory experiments with [`ErasureNoise`].
 
 pub mod bposd;
 pub mod circuit;
@@ -36,21 +53,29 @@ pub mod dem;
 pub mod distance;
 pub mod frame;
 mod gf2;
+pub mod herald;
 pub mod matching;
+pub mod repeat;
 pub mod sparse;
+pub mod splitting;
 mod stim;
+pub mod window;
 
 pub use bposd::{
     BpMethod, BpOsdDecoder, BpOsdOptions, BpOsdOutcome, MAX_BPOSD_DETECTORS, OsdMethod,
 };
-pub use circuit::{DetectorCircuit, MAX_OBSERVABLES, Noise, QecOp};
+pub use circuit::{CircuitStep, DetectorCircuit, ExtendedOp, MAX_OBSERVABLES, Noise, QecOp, Steps};
 pub use codes::{
-    CircuitNoise, MemoryBasis, repetition_code_memory, surface_code_memory,
-    surface_code_memory_with,
+    CircuitNoise, ErasureNoise, MAX_REPEATED_ROUNDS, MemoryBasis, repetition_code_memory,
+    repetition_code_memory_erasure, repetition_code_memory_erasure_repeated,
+    repetition_code_memory_repeated, surface_code_memory, surface_code_memory_erasure,
+    surface_code_memory_erasure_repeated, surface_code_memory_repeated, surface_code_memory_with,
 };
 pub use correlated::CorrelatedMatchingDecoder;
 pub use css::{
-    COLOR_DIRECTIONS, CssCode, CssSchedule, MAX_CSS_QUBITS, css_code_memory, css_code_memory_with,
+    COLOR_DIRECTIONS, CssCode, CssSchedule, MAX_CSS_QUBITS, css_code_memory,
+    css_code_memory_erasure, css_code_memory_erasure_repeated, css_code_memory_repeated,
+    css_code_memory_with,
 };
 pub use decoder::{MatchingEdge, MatchingGraph, UnionFindDecoder};
 pub use dem::{
@@ -63,8 +88,18 @@ pub use distance::{
     exact_circuit_distance_with_symmetries, graphlike_distance,
 };
 pub use frame::{DetectorSamples, sample_detectors};
+pub use herald::{ConditionedDecoder, HeraldedErrorModel, HeraldedMethod, heralded_error_model};
 pub use matching::{MAX_MATCHING_PAIRS, MatchingDecoder};
+pub use repeat::{MAX_REPEATED_OPERATIONS, RepeatedCircuit};
 pub use sparse::SparseMatchingDecoder;
+pub use splitting::{
+    EnumeratedFailureRate, LeadingFailures, MAX_SPLITTING_DECODES, MAX_SPLITTING_RATES,
+    SplittingEstimate, SplittingOptions, SplittingRate, enumerated_failure_rate, leading_failures,
+    splitting_failure_rate,
+};
+pub use window::{
+    ParallelWindowOptions, StreamState, WindowDecoder, WindowMethod, WindowOptions, WindowStream,
+};
 
 use crate::error::{QsoError, Result};
 use crate::rng::Rng;
@@ -97,6 +132,29 @@ impl Decoder for SparseMatchingDecoder {
 impl Decoder for CorrelatedMatchingDecoder {
     fn decode(&mut self, fired: &[usize]) -> Result<u64> {
         CorrelatedMatchingDecoder::decode(self, fired)
+    }
+}
+
+/// A decoder that conditions its model on the heralds that fired, shot by
+/// shot.
+pub trait HeraldedDecoder {
+    /// Predicted observable flips for the fired ordinary detectors
+    /// `fired`, given the fired herald detectors `heralds`.
+    fn decode_heralded(&mut self, fired: &[usize], heralds: &[usize]) -> Result<u64>;
+}
+
+impl HeraldedDecoder for ConditionedDecoder {
+    fn decode_heralded(&mut self, fired: &[usize], heralds: &[usize]) -> Result<u64> {
+        ConditionedDecoder::decode_heralded(self, fired, heralds)
+    }
+}
+
+/// `fired` holds every fired detector, herald detectors included; they are
+/// split into ordinary and herald detectors.
+impl Decoder for ConditionedDecoder {
+    fn decode(&mut self, fired: &[usize]) -> Result<u64> {
+        let (ordinary, heralds) = self.split(fired)?;
+        ConditionedDecoder::decode_heralded(self, &ordinary, &heralds)
     }
 }
 
@@ -133,6 +191,10 @@ impl From<DecoderKind> for DecoderChoice {
 }
 
 /// The decoders [`logical_error_rate_using`] can use (more may be added).
+///
+/// A circuit with herald detectors (see [`heralded_error_model`]) is
+/// decoded by a [`ConditionedDecoder`] (union-find, matching or BP+OSD);
+/// the other choices refuse it for now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -150,6 +212,73 @@ pub enum DecoderChoice {
     /// BP+OSD ([`BpOsdDecoder`] with its default options); for a circuit
     /// ([`DecoderChoice::build_for`]) on the model without decomposition.
     BpOsd,
+    /// Matching in sliding windows of `window` rounds committing `commit`
+    /// ([`WindowDecoder`]); for circuits only, whose rounds are
+    /// [`DetectorCircuit::detector_layers`].
+    WindowMatching { window: usize, commit: usize },
+    /// BP+OSD (default options) in sliding windows ([`WindowDecoder`]) on
+    /// the model without decomposition; for circuits only.
+    WindowBpOsd { window: usize, commit: usize },
+    /// Matching in parallel windows ([`WindowDecoder::parallel`]) that
+    /// commit `commit` rounds with `buffer` on each side; for circuits only.
+    ParallelWindowMatching { commit: usize, buffer: usize },
+    /// BP+OSD (default options) in parallel windows on the model without
+    /// decomposition; for circuits only.
+    ParallelWindowBpOsd { commit: usize, buffer: usize },
+}
+
+/// What a decoder of a circuit is built from: its models and the rounds
+/// of its detectors.
+trait Models {
+    fn model(&self, decompose: bool) -> Result<DetectorErrorModel>;
+    fn correlated(&self) -> Result<CorrelatedErrorModel>;
+    fn layers(&self) -> Vec<usize>;
+    fn has_extended(&self) -> bool;
+    fn heralded(&self, decompose: bool) -> Result<HeraldedErrorModel>;
+}
+
+impl Models for DetectorCircuit {
+    fn model(&self, decompose: bool) -> Result<DetectorErrorModel> {
+        detector_error_model(self, decompose)
+    }
+
+    fn has_extended(&self) -> bool {
+        DetectorCircuit::has_extended(self)
+    }
+
+    fn heralded(&self, decompose: bool) -> Result<HeraldedErrorModel> {
+        heralded_error_model(self, decompose)
+    }
+
+    fn correlated(&self) -> Result<CorrelatedErrorModel> {
+        correlated_error_model(self)
+    }
+
+    fn layers(&self) -> Vec<usize> {
+        self.detector_layers()
+    }
+}
+
+impl Models for RepeatedCircuit {
+    fn model(&self, decompose: bool) -> Result<DetectorErrorModel> {
+        self.detector_error_model(decompose)
+    }
+
+    fn has_extended(&self) -> bool {
+        RepeatedCircuit::has_extended(self)
+    }
+
+    fn heralded(&self, decompose: bool) -> Result<HeraldedErrorModel> {
+        self.heralded_error_model(decompose)
+    }
+
+    fn correlated(&self) -> Result<CorrelatedErrorModel> {
+        self.correlated_error_model()
+    }
+
+    fn layers(&self) -> Vec<usize> {
+        self.detector_layers()
+    }
 }
 
 impl DecoderChoice {
@@ -170,24 +299,109 @@ impl DecoderChoice {
             DecoderChoice::BpOsd => {
                 Box::new(BpOsdDecoder::new(&graph.to_dem(), BpOsdOptions::default())?)
             }
+            DecoderChoice::WindowMatching { .. }
+            | DecoderChoice::WindowBpOsd { .. }
+            | DecoderChoice::ParallelWindowMatching { .. }
+            | DecoderChoice::ParallelWindowBpOsd { .. } => {
+                return Err(QsoError::invalid(
+                    "decoder",
+                    "windows need the rounds of a circuit's detectors (build_for)",
+                ));
+            }
         })
     }
 
     /// The decoder of a circuit's detector error model: decomposed into a
-    /// matching graph for union-find and matching, with the parts of each
-    /// error for correlated matching, whole for BP+OSD.
+    /// matching graph for union-find and matching (also in windows), with
+    /// the parts of each error for correlated matching, whole for BP+OSD
+    /// (also in windows). A circuit with herald detectors is decoded by a
+    /// [`ConditionedDecoder`] (union-find, matching, BP+OSD with its
+    /// default options), which takes every fired detector and splits off
+    /// the heralds; the other choices refuse it.
     pub fn build_for(self, circuit: &DetectorCircuit) -> Result<Box<dyn Decoder + Send>> {
+        self.build_from(circuit)
+    }
+
+    /// [`DecoderChoice::build_for`] a circuit with repeated blocks, from
+    /// its folded models.
+    pub fn build_for_repeated(self, circuit: &RepeatedCircuit) -> Result<Box<dyn Decoder + Send>> {
+        self.build_from(circuit)
+    }
+
+    fn build_from(self, circuit: &dyn Models) -> Result<Box<dyn Decoder + Send>> {
+        if circuit.has_extended() {
+            // Matching graphs need the decomposed base; BP+OSD and the
+            // choices that refuse heralds take it whole.
+            let decompose = matches!(self, DecoderChoice::UnionFind | DecoderChoice::Matching);
+            let model = circuit.heralded(decompose)?;
+            if !model.herald_detectors().is_empty() {
+                let method = match self {
+                    DecoderChoice::UnionFind => HeraldedMethod::UnionFind,
+                    DecoderChoice::Matching => HeraldedMethod::Matching,
+                    DecoderChoice::BpOsd => HeraldedMethod::BpOsd(BpOsdOptions::default()),
+                    DecoderChoice::CorrelatedMatching
+                    | DecoderChoice::WindowMatching { .. }
+                    | DecoderChoice::WindowBpOsd { .. }
+                    | DecoderChoice::ParallelWindowMatching { .. }
+                    | DecoderChoice::ParallelWindowBpOsd { .. } => {
+                        let name = match self {
+                            DecoderChoice::CorrelatedMatching => "correlated matching",
+                            DecoderChoice::WindowMatching { .. } => "matching in windows",
+                            DecoderChoice::WindowBpOsd { .. } => "BP+OSD in windows",
+                            DecoderChoice::ParallelWindowMatching { .. } => {
+                                "matching in parallel windows"
+                            }
+                            _ => "BP+OSD in parallel windows",
+                        };
+                        return Err(QsoError::invalid(
+                            "decoder",
+                            format!(
+                                "{name} does not use heralds yet; use union-find, matching or BP+OSD"
+                            ),
+                        ));
+                    }
+                };
+                return Ok(Box::new(ConditionedDecoder::new(&model, method)?));
+            }
+        }
+        let bposd = WindowMethod::BpOsd(BpOsdOptions::default());
         Ok(match self {
             DecoderChoice::BpOsd => Box::new(BpOsdDecoder::new(
-                &detector_error_model(circuit, false)?,
+                &circuit.model(false)?,
                 BpOsdOptions::default(),
             )?),
-            DecoderChoice::CorrelatedMatching => Box::new(CorrelatedMatchingDecoder::new(
-                &correlated_error_model(circuit)?,
+            DecoderChoice::CorrelatedMatching => {
+                Box::new(CorrelatedMatchingDecoder::new(&circuit.correlated()?)?)
+            }
+            DecoderChoice::WindowMatching { window, commit } => Box::new(WindowDecoder::new(
+                &circuit.model(true)?,
+                &circuit.layers(),
+                WindowOptions { window, commit },
+                WindowMethod::Matching,
             )?),
-            _ => self.build(MatchingGraph::from_dem(&detector_error_model(
-                circuit, true,
-            )?)?)?,
+            DecoderChoice::WindowBpOsd { window, commit } => Box::new(WindowDecoder::new(
+                &circuit.model(false)?,
+                &circuit.layers(),
+                WindowOptions { window, commit },
+                bposd,
+            )?),
+            DecoderChoice::ParallelWindowMatching { commit, buffer } => {
+                Box::new(WindowDecoder::parallel(
+                    &circuit.model(true)?,
+                    &circuit.layers(),
+                    ParallelWindowOptions { commit, buffer },
+                    WindowMethod::Matching,
+                )?)
+            }
+            DecoderChoice::ParallelWindowBpOsd { commit, buffer } => {
+                Box::new(WindowDecoder::parallel(
+                    &circuit.model(false)?,
+                    &circuit.layers(),
+                    ParallelWindowOptions { commit, buffer },
+                    bposd,
+                )?)
+            }
+            _ => self.build(MatchingGraph::from_dem(&circuit.model(true)?)?)?,
         })
     }
 }
@@ -230,7 +444,9 @@ pub fn logical_error_rate_with(
 
 /// [`logical_error_rate`] with any decoder (of the model
 /// [`DecoderChoice::build_for`] gives); the shots are the same for every
-/// decoder.
+/// decoder. A circuit with herald detectors is decoded by a
+/// [`ConditionedDecoder`] (union-find, matching or BP+OSD); the other
+/// choices refuse it.
 pub fn logical_error_rate_using(
     circuit: &DetectorCircuit,
     shots: usize,
@@ -238,6 +454,57 @@ pub fn logical_error_rate_using(
     decoder: DecoderChoice,
 ) -> Result<LogicalErrorRate> {
     let mut decoder = decoder.build_for(circuit)?;
+    count_failures(circuit, decoder.as_mut(), shots, seed)
+}
+
+/// [`logical_error_rate_using`] for a circuit with repeated blocks: its
+/// shots sampled as they run, decoded by `decoder` built from its folded
+/// models ([`DecoderChoice::build_for_repeated`]). The shots are those of
+/// the expanded circuit while both take the same batches of shots (1024,
+/// unless a batch's records and detectors pass 128 MiB: the repeated
+/// circuit counts only the records a detector can reach).
+pub fn logical_error_rate_repeated(
+    circuit: &RepeatedCircuit,
+    shots: usize,
+    seed: u64,
+    decoder: DecoderChoice,
+) -> Result<LogicalErrorRate> {
+    let mut decoder = decoder.build_for_repeated(circuit)?;
+    count_failures(circuit, decoder.as_mut(), shots, seed)
+}
+
+/// [`logical_error_rate_using`] with a decoder already built for the
+/// circuit's detectors (all of them, herald detectors included), such as a
+/// [`ConditionedDecoder`] with options of its own or built from a
+/// [`HeraldedErrorModel`] that is also needed elsewhere; the shots are
+/// those every other decoder sees.
+pub fn logical_error_rate_decoding(
+    circuit: &DetectorCircuit,
+    shots: usize,
+    seed: u64,
+    decoder: &mut dyn Decoder,
+) -> Result<LogicalErrorRate> {
+    count_failures(circuit, decoder, shots, seed)
+}
+
+/// [`logical_error_rate_decoding`] for a circuit with repeated blocks,
+/// sampled as it runs (the shots of [`logical_error_rate_repeated`]).
+pub fn logical_error_rate_repeated_decoding(
+    circuit: &RepeatedCircuit,
+    shots: usize,
+    seed: u64,
+    decoder: &mut dyn Decoder,
+) -> Result<LogicalErrorRate> {
+    count_failures(circuit, decoder, shots, seed)
+}
+
+/// Sample `shots` shots in blocks, decode each, and count the failures.
+fn count_failures(
+    circuit: &dyn frame::Walk,
+    decoder: &mut dyn Decoder,
+    shots: usize,
+    seed: u64,
+) -> Result<LogicalErrorRate> {
     let mut rng = Rng::seed_from_u64(seed);
     // Blocks of whole batches, with at most MAX_SAMPLED_EVENTS bits of
     // results, so the stream equals one call.

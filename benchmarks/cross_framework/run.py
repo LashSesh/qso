@@ -35,7 +35,7 @@ import frameworks as fw  # noqa: E402
 PACKAGES = [
     "metatron-qso", "qiskit", "qiskit-aer", "qulacs", "cirq-core", "pennylane",
     "pennylane-lightning", "thewalrus", "numpy", "projectq", "stim", "pymatching", "pyscf",
-    "ldpc", "qutip", "pycce",
+    "ldpc", "qutip", "pycce", "sympy", "qiskit-addon-obp", "qiskit-ibm-runtime", "radicalpy",
 ]
 
 # ----------------------------------------------------------------------------
@@ -224,13 +224,18 @@ def correctness(quick: bool) -> dict:
             "max_density_matrix_difference_vs_qiskit_aer": density_diff,
         },
         "qec_vs_stim": qec_vs_stim(quick),
+        "repeated_vs_stim": repeated_vs_stim(quick),
         "bposd_vs_ldpc": bposd_vs_ldpc(quick),
+        "heralds": heralds_vs_references(quick),
         "correlated_and_distance_vs_stim": correlated_and_distance_vs_stim(quick),
         "chemistry_vs_pyscf": chemistry_vs_pyscf(),
         "spins_vs_qutip": spins_vs_qutip(),
         "redfield_vs_qutip": redfield_vs_qutip(),
         "bath_vs_pycce": bath_vs_pycce(),
         "generalised_bath_vs_pycce": generalised_bath_vs_pycce(),
+        "transport_vs_qutip": transport_in_child(quick),
+        "pauli_propagation": pauli_propagation_vs_references(quick),
+        "radical_pairs": radical_pairs_vs_references(quick),
     }
 
 
@@ -354,6 +359,78 @@ def qec_vs_stim(quick: bool) -> dict:
             "sparse_matching_max_relative_weight_difference": weight_diff,
         }
     out["decoding_speed"] = decoding_speed(quick)
+    return out
+
+
+def repeated_vs_stim(quick: bool) -> dict:
+    """Long experiments with REPEAT blocks (1.61): Stim's generated memory
+    experiments of thousands of rounds, read by QSO with their blocks kept;
+    the folded detector error models against Stim's term by term, the
+    detection-event rates, and the logical error rate of QSO's parallel
+    windows next to PyMatching on the whole experiment."""
+    import pymatching
+    import stim
+
+    import metatron_qso as q
+
+    out = {}
+    for task, d, rounds in [
+        ("surface_code:rotated_memory_z", 5, 1000 if quick else 10_000),
+        ("repetition_code:memory", 7, 2000 if quick else 20_000),
+    ]:
+        sc = stim.Circuit.generated(
+            task,
+            distance=d,
+            rounds=rounds,
+            after_clifford_depolarization=0.003,
+            before_round_data_depolarization=0.002,
+            before_measure_flip_probability=0.004,
+            after_reset_flip_probability=0.003,
+        )
+        c = q.RepeatedCircuit.from_stim(str(sc))
+        t = time.perf_counter()
+        model = c.detector_error_model()
+        ours_time = time.perf_counter() - t
+        t = time.perf_counter()
+        stim_dem = sc.detector_error_model(decompose_errors=False)
+        stim_time = time.perf_counter() - t
+        theirs: dict = {}
+        for inst in stim_dem.flattened():
+            if inst.type != "error":
+                continue
+            targets = inst.targets_copy()
+            dets = tuple(sorted(t.val for t in targets if t.is_relative_detector_id()))
+            obs = sum(1 << t.val for t in targets if t.is_logical_observable_id())
+            e = theirs.get((dets, obs), 0.0)
+            p = inst.args_copy()[0]
+            theirs[(dets, obs)] = e * (1 - p) + p * (1 - e)
+        ours = {(tuple(dets), obs): p for p, dets, obs in model.errors}
+        keys = set(theirs) | set(ours)
+        diff = max(abs(theirs.get(k, 0.0) - ours.get(k, 0.0)) / max(theirs.get(k, 0.0), ours.get(k, 0.0)) for k in keys)
+        # Shots × detectors stay below the 2³⁰ entries of an array.
+        shots = 2000
+        det, _ = c.sample(shots, seed=1)
+        ref = sc.compile_detector_sampler(seed=2).sample(shots)
+        a, b = det.mean(axis=0), ref.mean(axis=0)
+        sigma = np.sqrt(np.maximum(a * (1 - a) + b * (1 - b), 1e-300) / shots)
+        matching = pymatching.Matching.from_detector_error_model(sc.detector_error_model(decompose_errors=True))
+        d2, o2 = sc.compile_detector_sampler(seed=3).sample(shots, separate_observables=True)
+        mwpm = float(np.mean(np.any(matching.decode_batch(d2) != o2, axis=1)))
+        parallel = q.logical_error_rate(c, shots, seed=4, decoder="parallel_window_matching", commit=d, buffer=d)
+        out[f"{task} d={d}, {rounds} rounds"] = {
+            "stored_operations": c.n_stored_operations,
+            "expanded_operations": c.n_operations,
+            "detectors": c.n_detectors,
+            "error_mechanisms": len(ours),
+            "error_mechanisms_only_one_side": sum(1 for k in keys if k not in theirs or k not in ours),
+            "max_relative_probability_difference": diff,
+            "model_seconds_qso": ours_time,
+            "model_seconds_stim": stim_time,
+            "max_detector_rate_z_score": float(np.max(np.abs(a - b) / sigma)),
+            "shots": shots,
+            "logical_error_rate_parallel_windows": parallel.rate,
+            "logical_error_rate_pymatching": mwpm,
+        }
     return out
 
 
@@ -554,6 +631,827 @@ def bposd_vs_ldpc(quick: bool) -> dict:
             "logical_error_rate_qso_pipeline": q.logical_error_rate(c, cshots, seed=6, decoder="bposd").rate,
         }
     return out
+
+
+HERALDED_CHANNELS = ("HERALDED_ERASE", "HERALDED_PAULI_CHANNEL_1")
+
+# A Stim-format circuit with both heralded channels, unread and doubly read
+# heralds and a REPEAT block (the repeat test of 1.66).
+HERALDS_REPEATED = """R 0 1 2 3 4
+M 1 3
+REPEAT 6 {
+    HERALDED_ERASE(0.1) 0 2
+    DETECTOR rec[-2]
+    DETECTOR rec[-1]
+    HERALDED_PAULI_CHANNEL_1(0.01, 0.02, 0.03, 0.04) 4
+    DETECTOR rec[-1]
+    DEPOLARIZE1(0.01) 0 2 4
+    CX 0 1 2 1 2 3 4 3
+    HERALDED_ERASE(0.05) 1 3
+    DETECTOR rec[-1]
+    MR 1 3
+    DETECTOR rec[-1] rec[-8]
+    DETECTOR rec[-2] rec[-9]
+}
+M 0 2 4
+DETECTOR rec[-2] rec[-3] rec[-5]
+DETECTOR rec[-1] rec[-2] rec[-4]
+OBSERVABLE_INCLUDE(0) rec[-1]
+"""
+
+
+def xor_merge(model: dict, key: tuple, p: float) -> None:
+    """Merge an independent error of probability p into model[key]."""
+    e = model.get(key, 0.0)
+    model[key] = e * (1 - p) + p * (1 - e)
+
+
+def stim_model(dem) -> dict:
+    """An undecomposed Stim model as {(sorted detectors, observable mask):
+    probability}, a detector named twice cancelling and errors of equal
+    effect merged."""
+    out: dict = {}
+    for inst in dem.flattened():
+        if inst.type != "error":
+            continue
+        dets: set = set()
+        obs = 0
+        for t in inst.targets_copy():
+            if t.is_relative_detector_id():
+                dets ^= {t.val}
+            elif t.is_logical_observable_id():
+                obs ^= 1 << t.val
+        xor_merge(out, (tuple(sorted(dets)), obs), inst.args_copy()[0])
+    return out
+
+
+def qso_model(errors) -> dict:
+    """QSO's (probability, detectors, observables) list as a dictionary
+    like stim_model's."""
+    out: dict = {}
+    for p, dets, obs in errors:
+        xor_merge(out, (tuple(dets), obs), p)
+    return out
+
+
+def compare_models(ours: dict, theirs: dict) -> tuple[int, float]:
+    """Mechanisms of positive probability on only one side, and the largest
+    relative difference of probabilities (1 for a one-sided mechanism)."""
+    ours = {k: v for k, v in ours.items() if v > 0}
+    theirs = {k: v for k, v in theirs.items() if v > 0}
+    keys = set(ours) | set(theirs)
+    only = sum(1 for k in keys if k not in ours or k not in theirs)
+    diff = max((abs(ours.get(k, 0.0) - theirs.get(k, 0.0)) / max(ours.get(k, 0.0), theirs.get(k, 0.0)) for k in keys), default=0.0)
+    return only, diff
+
+
+def herald_reference(sc) -> dict:
+    """Stim-only reference of QSO's heralded split of a circuit. A herald is
+    owned when exactly one reader reads its record (an odd number of
+    times), a detector that reads no other record (pairs cancel); its
+    detector is a herald detector. `base`: Stim's undecomposed model of the
+    circuit with owned heralds replaced by MPAD 0 (every other heralded
+    target kept), `base_circuit` that circuit; `heralds`: herald detector →
+    (probability that it fires, its parts given that it fired), the X part
+    with (hX + hY)/h and the Z part with (hZ + hY)/h (½ each for an
+    erasure); where X and Z have the same effect, one part with
+    (hX + hZ)/h, the probability that exactly one of them happened (Y has
+    none). The parts are read off two Stim models in
+    which every heralded channel is HERALDED_PAULI_CHANNEL_1 with only X
+    (resp. only Z) and every other noise is removed: each mechanism with
+    an owned herald detector is that detector and the part."""
+    import stim
+
+    flat = sc.flattened()
+    m = 0
+    herald_args: dict = {}
+    det_records: list = []
+    readers: dict = {}
+    for inst in flat:
+        if inst.name in HERALDED_CHANNELS:
+            for _ in inst.targets_copy():
+                herald_args[m] = (inst.name, inst.gate_args_copy())
+                m += 1
+        elif stim.gate_data(inst.name).produces_measurements:
+            m += len(inst.targets_copy())
+        elif inst.name == "DETECTOR":
+            recs: dict = {}
+            for t in inst.targets_copy():
+                recs[m + t.value] = recs.get(m + t.value, 0) ^ 1
+            odd = sorted(r for r, n in recs.items() if n)
+            for r in odd:
+                key = ("D", len(det_records))
+                readers.setdefault(r, {})[key] = readers.get(r, {}).get(key, 0) ^ 1
+            det_records.append(odd)
+        elif inst.name == "OBSERVABLE_INCLUDE":
+            key = ("L", int(inst.gate_args_copy()[0]))
+            for t in inst.targets_copy():
+                r = m + t.value
+                readers.setdefault(r, {})[key] = readers.get(r, {}).get(key, 0) ^ 1
+    owned: dict = {}
+    for r in herald_args:
+        rd = [x for x, n in readers.get(r, {}).items() if n]
+        if len(rd) == 1 and rd[0][0] == "D" and det_records[rd[0][1]] == [r]:
+            owned[r] = rd[0][1]
+    base_c = stim.Circuit()
+    m = 0
+    for inst in flat:
+        if inst.name in HERALDED_CHANNELS:
+            for t in inst.targets_copy():
+                if m in owned:
+                    base_c.append("MPAD", [0])
+                else:
+                    base_c.append(inst.name, [t], inst.gate_args_copy())
+                m += 1
+        else:
+            base_c.append(inst)
+            if stim.gate_data(inst.name).produces_measurements:
+                m += len(inst.targets_copy())
+    base = stim_model(base_c.detector_error_model(approximate_disjoint_errors=True))
+    owned_dets = set(owned.values())
+    effects: dict = {}
+    for which, args in (("x", [0, 0.5, 0, 0]), ("z", [0, 0, 0, 0.5])):
+        c = stim.Circuit()
+        for inst in flat:
+            g = stim.gate_data(inst.name)
+            if inst.name in HERALDED_CHANNELS:
+                c.append("HERALDED_PAULI_CHANNEL_1", inst.targets_copy(), args)
+            elif g.produces_measurements:
+                c.append(inst.name, inst.targets_copy())
+            elif not g.is_noisy_gate:
+                c.append(inst)
+        for dets, obs in stim_model(c.detector_error_model(approximate_disjoint_errors=True)):
+            hs = [d for d in dets if d in owned_dets]
+            if len(hs) == 1:
+                effects[(hs[0], which)] = (tuple(d for d in dets if d != hs[0]), obs)
+    heralds = {}
+    for r, k in owned.items():
+        name, a = herald_args[r]
+        if name == "HERALDED_ERASE":
+            h, qx, qz, qxz = a[0], 0.5, 0.5, 0.5
+        else:
+            h = a[0] + a[1] + a[2] + a[3]
+            qx, qz, qxz = ((a[1] + a[2]) / h, (a[3] + a[2]) / h, (a[1] + a[3]) / h) if h > 0 else (0.0, 0.0, 0.0)
+        parts: dict = {}
+        ex, ez = effects.get((k, "x"), ((), 0)), effects.get((k, "z"), ((), 0))
+        if ex == ez:
+            if (ex[0] or ex[1]) and qxz > 0:
+                parts[ex] = qxz
+        else:
+            for eff, qq in ((ex, qx), (ez, qz)):
+                if (eff[0] or eff[1]) and qq > 0:
+                    xor_merge(parts, eff, qq)
+        heralds[k] = (h, parts)
+    return {"heralds": dict(sorted(heralds.items())), "base": base, "base_circuit": base_c}
+
+
+def random_heralded_circuit(seed: int) -> str:
+    """A random Stim-format circuit (exact probabilities, deterministic
+    detectors) with both heralded channels: repeated and duplicate targets,
+    probabilities 0 and 1, heralds read by detectors (also twice, three
+    times and two at once), by observables or not at all, other noise and
+    measurement flips; a third of them partly in a REPEAT block."""
+    import random
+
+    rng = random.Random(1000 + seed)
+    n = 2 + seed % 6
+    erase_ps = [0.0, 0.1, 0.03, 0.2, 1.0, 0.25, 0.0123456789]
+    pauli_ps = [0.0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.25]
+
+    def item(lines: list) -> None:
+        a = rng.randrange(n)
+        b = (a + 1 + rng.randrange(n - 1)) % n
+        k = rng.randrange(13)
+        if k == 0:
+            lines.append(f"H {a}")
+        elif k == 1:
+            lines.append(f"S {a}")
+        elif k == 2:
+            lines.append(f"CX {a} {b}")
+        elif k == 3:
+            lines.append(f"CZ {a} {b}")
+        elif k == 4:
+            lines.append(rng.choice([f"X_ERROR(0.01) {a}", f"Y_ERROR(0.02) {a}", f"Z_ERROR(0.03) {a}",
+                                     f"DEPOLARIZE1(0.01) {a}", f"DEPOLARIZE2(0.02) {a} {b}"]))
+        elif k == 5:
+            lines.append(f"R {a}")
+        elif k in (6, 7, 8):
+            targets = [a] if rng.random() < 0.5 else [a, rng.choice([a, b])]
+            if k in (6, 8):
+                lines.append(f"HERALDED_ERASE({rng.choice(erase_ps)!r}) " + " ".join(map(str, targets)))
+            else:
+                while True:
+                    ps = [rng.choice(pauli_ps) for _ in range(4)]
+                    if sum(ps) <= 1:
+                        break
+                lines.append("HERALDED_PAULI_CHANNEL_1(" + ", ".join(repr(p) for p in ps) + ") " + " ".join(map(str, targets)))
+            t = len(targets)
+            for i in range(t):
+                lb = t - i
+                r = rng.randrange(9)
+                if r in (0, 1, 2):
+                    lines.append(f"DETECTOR rec[-{lb}]")
+                elif r == 4:
+                    lines.append(f"OBSERVABLE_INCLUDE({rng.randrange(2)}) rec[-{lb}]")
+                elif r == 5:
+                    lines.append(f"DETECTOR rec[-{lb}]")
+                    lines.append(f"OBSERVABLE_INCLUDE(0) rec[-{lb}]")
+                elif r == 6 and i == 1:
+                    lines.append("DETECTOR rec[-2] rec[-1]")
+                elif r == 7:
+                    lines.append(f"DETECTOR rec[-{lb}] rec[-{lb}] rec[-{lb}]")
+                elif r != 3:
+                    lines.append(f"DETECTOR rec[-{lb}]")
+                    lines.append(f"DETECTOR rec[-{lb}]")
+        else:
+            lines.append(f"M(0.01) {a}")
+            lines.append(f"DEPOLARIZE1(0.01) {a}")
+            lines.append(f"M {a}")
+            if rng.random() < 0.25:
+                lines.append(f"OBSERVABLE_INCLUDE({rng.randrange(3)}) rec[-2] rec[-1]")
+            else:
+                lines.append("DETECTOR rec[-2] rec[-1]")
+
+    lines: list = []
+    for _ in range(10 + rng.randrange(30)):
+        item(lines)
+    if seed % 3 == 0:
+        body: list = []
+        for _ in range(3 + rng.randrange(10)):
+            item(body)
+        lines.append(f"REPEAT {2 + rng.randrange(4)} {{")
+        lines += ["    " + line for line in body]
+        lines.append("}")
+        for _ in range(rng.randrange(8)):
+            item(lines)
+    return "\n".join(lines) + "\n"
+
+
+def surface_capacity_circuit(d: int, p: str) -> str:
+    """The rotated surface code of distance d at code capacity with heralds
+    (Z memory), in Stim's format: data in |0⟩, each erased with p (a herald
+    detector after each), the Z checks of the readout as detectors and a Z
+    logical as observable 0."""
+    hx, hz = [], []
+    for i in range(-1, d):
+        for j in range(-1, d):
+            cells = [a * d + b for a in (i, i + 1) for b in (j, j + 1) if 0 <= a < d and 0 <= b < d]
+            x = (i + j) % 2 == 0
+            if len(cells) == 4 or (len(cells) == 2 and ((x and i in (-1, d - 1)) or (not x and j in (-1, d - 1)))):
+                (hx if x else hz).append(cells)
+    zl = next(row for row in ([i * d + j for j in range(d)] for i in range(d))
+              if all(len(set(row) & set(c)) % 2 == 0 for c in hx))
+    n = d * d
+    lines = ["R " + " ".join(map(str, range(n))), f"HERALDED_ERASE({p}) " + " ".join(map(str, range(n)))]
+    lines += [f"DETECTOR rec[-{n - k}]" for k in range(n)]
+    lines.append("M " + " ".join(map(str, range(n))))
+    lines += ["DETECTOR " + " ".join(f"rec[-{n - j}]" for j in z) for z in hz]
+    lines.append("OBSERVABLE_INCLUDE(0) " + " ".join(f"rec[-{n - j}]" for j in zl))
+    return "\n".join(lines) + "\n"
+
+
+def supports_flip(parts) -> bool:
+    """Whether some combination of the parts (detectors, observable mask)
+    fires no detector and flips an observable (rank over GF(2))."""
+
+    def rank(rows):
+        piv: dict = {}
+        r = 0
+        for v in rows:
+            while v:
+                h = v.bit_length() - 1
+                if h in piv:
+                    v ^= piv[h]
+                else:
+                    piv[h] = v
+                    r += 1
+                    break
+        return r
+
+    rows = [o | sum(1 << (64 + d) for d in dets) for dets, o in parts]
+    full = rank(rows)
+    flipped = 0
+    for _, o in parts:
+        flipped |= o
+    return any(rank(rows + [1 << k]) == full for k in range(64) if flipped >> k & 1)
+
+
+def two_proportion_z(a: int, b: int, n: int) -> float:
+    """|z| of two rates a/n and b/n (0 when both are 0 or 1)."""
+    pa, pb = a / n, b / n
+    s = math.sqrt((pa * (1 - pa) + pb * (1 - pb)) / n)
+    return abs(pa - pb) / s if s > 0 else 0.0
+
+
+def heralds_vs_references(quick: bool) -> dict:
+    """Erasures with heralds (1.66) against Stim 1.16, PyMatching 2.4 and
+    ldpc 2.4.1. Models: QSO's undecomposed models of its erasure memory
+    experiments (through their export), of random Stim-format circuits with
+    both heralded channels (a third with REPEAT blocks) and of a repeated
+    circuit (folded) against Stim's
+    detector_error_model(approximate_disjoint_errors=True) term by term;
+    decomposed models against Stim's decompose_errors=True part by part;
+    QSO's heralded split (herald detectors, base, parts) against a
+    Stim-only reference. Rates: detection-event and herald rates of QSO's
+    sampler against Stim's. Decoders conditioned on the fired heralds shot
+    by shot: sparse matching against PyMatching rebuilt per shot (weights
+    and predictions), BP+OSD against ldpc's BpOsdDecoder with
+    update_channel_probs (OSD-0 shot by shot, OSD-CS by rates), pure
+    erasure (failures only where the erased set supports a logical, and
+    there half), and Pauli parts above ½ against PyMatching's negative
+    weights and ldpc given the same applied errors. Closed forms: the repetition code fails with p^d/2
+    (enumerated exactly), the rotated surface code at p = ½ code capacity
+    with ¼ at every odd distance."""
+    import pymatching
+    import stim
+    from ldpc import BpOsdDecoder as LdpcBpOsd
+
+    import metatron_qso as q
+
+    out: dict = {"models": {}, "decomposed": {}, "rates": {}, "decoders": {}, "pure_erasure": {}, "closed_forms": {}, "seconds": {}}
+    started = time.perf_counter()
+
+    # Models.
+    cases: dict = {}
+    for p, share in ((0.01, 0.98), (0.005, 0.5)):
+        noise = q.ErasureNoise(p, erasure_share=share)
+        tag = f"p={p}, erasure share {share}"
+        for d in (3, 5):
+            cases[f"repetition d={d}, {d} rounds, {tag}"] = q.repetition_code_memory(d, d, noise)
+        cases[f"surface d=3, 3 rounds, {tag}"] = q.surface_code_memory(3, 3, noise)
+        cases[f"surface X d=3, 3 rounds, {tag}"] = q.surface_code_memory(3, 3, noise, basis="x")
+        cases[f"surface d=5, 5 rounds, {tag}"] = q.surface_code_memory(5, 5, noise)
+        cases[f"colour d=5, 5 rounds, {tag}"] = q.css_code_memory(q.CssCode.color_code(5), 5, noise)
+    texts = {f"random circuit {s}": random_heralded_circuit(s) for s in range(20 if quick else 60)}
+    texts["repeated circuit (folded)"] = HERALDS_REPEATED
+    for name, text in texts.items():
+        cases[name] = q.RepeatedCircuit.from_stim(text)
+    for name, c in cases.items():
+        sc = stim.Circuit(texts[name] if name in texts else c.to_stim())
+        only, diff = compare_models(qso_model(c.detector_error_model().errors),
+                                    stim_model(sc.detector_error_model(approximate_disjoint_errors=True)))
+        ref = herald_reference(sc)
+        hm = c.heralded_error_model(decompose=False)
+        hd = hm.herald_detectors
+        base_only, base_diff = compare_models(qso_model(hm.base.errors), ref["base"])
+        prob_diff = parts_diff = 0.0
+        parts_only = 0
+        if hd == list(ref["heralds"]):
+            for i, k in enumerate(hd):
+                h, parts = ref["heralds"][k]
+                ours_h = hm.herald_probability(i)
+                prob_diff = max(prob_diff, abs(ours_h - h) / max(h, 1e-300) if ours_h != h else 0.0)
+                if h > 0:
+                    po, pd = compare_models(qso_model(hm.outcomes(i)), parts)
+                    parts_only += po
+                    parts_diff = max(parts_diff, pd)
+        out["models"][name] = {
+            "detectors": sc.num_detectors,
+            "herald_detectors": len(hd),
+            "error_mechanisms": len(c.detector_error_model().errors),
+            "error_mechanisms_only_one_side": only,
+            "max_relative_probability_difference": diff,
+            "herald_detectors_equal": hd == list(ref["heralds"]),
+            "base_errors": len(ref["base"]),
+            "base_errors_only_one_side": base_only,
+            "base_max_relative_probability_difference": base_diff,
+            "herald_probability_max_relative_difference": prob_diff,
+            "herald_parts_only_one_side": parts_only,
+            "herald_parts_max_relative_probability_difference": parts_diff,
+        }
+        if not name.startswith(("colour", "random", "repeated")):
+            theirs = stim_parts(sc.detector_error_model(decompose_errors=True, approximate_disjoint_errors=True))
+            ours: dict = {}
+            for p, parts in c.correlated_error_model().errors:
+                xor_merge(ours, tuple(sorted((tuple(d), o) for d, o in parts)), p)
+            only, diff = compare_models(ours, theirs)
+            out["decomposed"][name] = {
+                "error_mechanisms": len(theirs),
+                "decomposed_errors_only_one_side": only,
+                "decomposed_max_relative_probability_difference": diff,
+            }
+    out["seconds"]["models"] = time.perf_counter() - started
+
+    # Detection-event and herald rates against Stim's sampler.
+    started = time.perf_counter()
+    shots = 100_000 if quick else 1_000_000
+    chunk = 100_000
+    for name, c in {
+        "surface d=3, 3 rounds, p=0.01, erasure share 0.9": q.surface_code_memory(3, 3, q.ErasureNoise(0.01, erasure_share=0.9)),
+        "repetition d=5, 5 rounds, p=0.01, erasure share 0.98": q.repetition_code_memory(5, 5, q.ErasureNoise(0.01, erasure_share=0.98)),
+    }.items():
+        sc = stim.Circuit(c.to_stim())
+        sampler = sc.compile_detector_sampler(seed=2)
+        a = np.zeros(sc.num_detectors)
+        b = np.zeros(sc.num_detectors)
+        for k in range(shots // chunk):
+            det, _ = c.sample(chunk, seed=1 + k)
+            a += det.sum(axis=0)
+            b += sampler.sample(chunk).sum(axis=0)
+        a, b = a / shots, b / shots
+        sigma = np.sqrt(np.maximum(a * (1 - a) + b * (1 - b), 1e-300) / shots)
+        z = np.abs(a - b) / sigma
+        hd = list(herald_reference(sc)["heralds"])
+        is_h = np.zeros(sc.num_detectors, dtype=bool)
+        is_h[hd] = True
+        out["rates"][name] = {
+            "shots": shots,
+            "detectors": sc.num_detectors,
+            "herald_detectors": len(hd),
+            "max_detector_rate_z_score": float(np.max(z[~is_h])),
+            "max_herald_rate_z_score": float(np.max(z[is_h])),
+        }
+    out["seconds"]["rates"] = time.perf_counter() - started
+
+    # Decoders conditioned on the fired heralds, mixed noise.
+    started = time.perf_counter()
+    dshots = 1000 if quick else 5000
+    for d in (3, 5):
+        for share in (0.5, 0.9):
+            name = f"surface d={d}, {d} rounds, p=0.01, erasure share {share}"
+            c = q.surface_code_memory(d, d, q.ErasureNoise(0.01, erasure_share=share))
+            sc = stim.Circuit(c.to_stim())
+            ref = herald_reference(sc)
+            heralds = ref["heralds"]
+            hd = np.array(list(heralds), dtype=int)
+            is_h = np.zeros(sc.num_detectors, dtype=bool)
+            is_h[hd] = True
+            ordinary = np.flatnonzero(~is_h)
+            base_parts: dict = {}
+            for parts, p in stim_parts(ref["base_circuit"].detector_error_model(
+                    decompose_errors=True, approximate_disjoint_errors=True)).items():
+                for part in parts:
+                    xor_merge(base_parts, part, p)
+
+            def matching(edges: dict):
+                m = pymatching.Matching()
+                for (dets, obs), p in edges.items():
+                    if p <= 0 or not dets:
+                        continue
+                    faults = {k for k in range(64) if obs >> k & 1}
+                    w = math.log((1 - p) / p) if p < 0.5 else 0.0
+                    if len(dets) == 1:
+                        m.add_boundary_edge(dets[0], fault_ids=faults, weight=w, error_probability=min(p, 0.5),
+                                            merge_strategy="smallest-weight")
+                    else:
+                        m.add_edge(dets[0], dets[1], fault_ids=faults, weight=w, error_probability=min(p, 0.5),
+                                   merge_strategy="smallest-weight")
+                return m
+
+            def bits_to_mask(bits) -> int:
+                return int(sum(int(x) << k for k, x in enumerate(bits)))
+
+            # PyMatching ignoring heralds: owned heralds' parts at their
+            # unconditional probabilities (h times the conditioned one).
+            blind = dict(base_parts)
+            for h, parts in heralds.values():
+                for eff, qq in parts.items():
+                    xor_merge(blind, eff, h * qq)
+            blind_m = matching(blind)
+            sparse = q.ConditionedDecoder(c.heralded_error_model(decompose=True), "matching")
+            uf = q.ConditionedDecoder(c.heralded_error_model(decompose=True), "union_find")
+            full = c.heralded_error_model(decompose=False)
+            osd0 = q.ConditionedDecoder(full, "bposd", osd="osd0", osd_order=0)
+            osdcs = q.ConditionedDecoder(full, "bposd", osd="cs", osd_order=7)
+            slots = osd0.slots()
+            col = {(tuple(dets), obs): j for j, (_, dets, obs) in enumerate(slots)}
+            wanted = {k for k, p in ref["base"].items() if p > 0 and k[0]}
+            for _, parts in heralds.values():
+                wanted |= {k for k in parts if k[0]}
+            columns_only_one_side = len(wanted ^ set(col))
+            row_of = {int(dd): i for i, dd in enumerate(ordinary)}
+            H = np.zeros((len(ordinary), len(slots)), dtype=np.uint8)
+            for j, (_, dets, _) in enumerate(slots):
+                for dd in dets:
+                    H[row_of[dd], j] = 1
+            col_obs = np.array([o for _, _, o in slots], dtype=np.uint64)
+            prior0 = np.array([ref["base"].get((tuple(dets), obs), 0.0) for _, dets, obs in slots])
+            kw = dict(max_iter=50, bp_method="minimum_sum", ms_scaling_factor=0.625)
+            ldpc0 = LdpcBpOsd(H, channel_probs=list(prior0), osd_method="osd0", osd_order=0, **kw)
+            ldpccs = LdpcBpOsd(H, channel_probs=list(prior0), osd_method="osd_cs", osd_order=7, **kw)
+            det, flips = c.sample(dshots, seed=3)
+            actual = (flips.astype(np.uint64) << np.arange(flips.shape[1], dtype=np.uint64)).sum(axis=1)
+            fails = dict.fromkeys(("sparse_matching", "pymatching", "union_find", "pymatching_ignoring_heralds",
+                                   "bposd_osd0", "ldpc_osd0", "bposd_osd_cs", "ldpc_osd_cs"), 0)
+            weight_diff = 0.0
+            match_disagree = match_ties = osd0_disagree = cs_disagree = missing_parts = beyond = 0
+            t_ref = 0.0
+            for s in range(dshots):
+                row = det[s]
+                fired_h = [int(k) for k in hd[row[hd]]]
+                fired = [int(k) for k in ordinary[row[ordinary]]]
+                syn = row.copy()
+                syn[hd] = False
+                preds = dict.fromkeys(fails, 0)
+                if fired:
+                    t0 = time.perf_counter()
+                    edges = dict(base_parts)
+                    for k in fired_h:
+                        for eff, qq in heralds[k][1].items():
+                            xor_merge(edges, eff, qq)
+                    m = matching(edges)
+                    nd = m.num_detectors
+                    beyond += bool(syn[nd:].any())
+                    bits, w = m.decode(syn[:nd], return_weight=True)
+                    t_ref += time.perf_counter() - t0
+                    preds["pymatching"] = bits_to_mask(bits)
+                    preds["sparse_matching"], ours_w = sparse.decode_with_weight(fired, fired_h)
+                    shot_diff = abs(ours_w - w) / max(1.0, w)
+                    weight_diff = max(weight_diff, shot_diff)
+                    # Erased parts weigh 0, so corrections of equal weight in
+                    # different classes are common: such a tie is not a
+                    # disagreement (both are minimum-weight).
+                    match_ties += preds["sparse_matching"] != bits_to_mask(bits) and shot_diff <= TOLERANCES["matching_weight"]
+                    preds["pymatching_ignoring_heralds"] = bits_to_mask(blind_m.decode(syn[:blind_m.num_detectors]))
+                    preds["union_find"] = uf.decode(fired, fired_h)
+                    pri = prior0.copy()
+                    for k in fired_h:
+                        for eff, qq in heralds[k][1].items():
+                            j = col.get(eff)
+                            if j is None:
+                                missing_parts += 1
+                                continue
+                            pri[j] = pri[j] * (1 - qq) + qq * (1 - pri[j])
+                    srow = syn[ordinary].astype(np.uint8)
+                    for dec, key in ((ldpc0, "ldpc_osd0"), (ldpccs, "ldpc_osd_cs")):
+                        dec.update_channel_probs(pri)
+                        x = dec.decode(srow)
+                        preds[key] = int(np.bitwise_xor.reduce(col_obs[x.astype(bool)], initial=np.uint64(0)))
+                    preds["bposd_osd0"] = osd0.decode(fired, fired_h)
+                    preds["bposd_osd_cs"] = osdcs.decode(fired, fired_h)
+                else:
+                    # No ordinary detector fired: every decoder predicts no
+                    # flip; QSO's are asked all the same.
+                    for dec, key in ((sparse, "sparse_matching"), (uf, "union_find"), (osd0, "bposd_osd0"), (osdcs, "bposd_osd_cs")):
+                        preds[key] = dec.decode(fired, fired_h)
+                match_disagree += preds["sparse_matching"] != preds["pymatching"]
+                osd0_disagree += preds["bposd_osd0"] != preds["ldpc_osd0"]
+                cs_disagree += preds["bposd_osd_cs"] != preds["ldpc_osd_cs"]
+                for key, v in preds.items():
+                    fails[key] += v != int(actual[s])
+            out["decoders"][name] = {
+                "shots": dshots,
+                "detectors": sc.num_detectors,
+                "herald_detectors": len(hd),
+                "bposd_columns": len(slots),
+                "bposd_columns_only_one_side": columns_only_one_side,
+                "herald_parts_not_among_columns": missing_parts,
+                "fired_detectors_without_edges": beyond,
+                "sparse_matching_max_relative_weight_difference": weight_diff,
+                "sparse_matching_disagreement_with_pymatching": match_disagree / dshots,
+                "sparse_matching_ties_with_pymatching": match_ties / dshots,
+                "sparse_matching_disagreement_with_pymatching_not_tied": (match_disagree - match_ties) / dshots,
+                "bposd_osd0_disagreement_with_ldpc": osd0_disagree / dshots,
+                "bposd_osd_cs_disagreement_with_ldpc": cs_disagree / dshots,
+                "bposd_osd_cs_logical_error_rate_z_score": two_proportion_z(fails["bposd_osd_cs"], fails["ldpc_osd_cs"], dshots),
+                "logical_error_rates": {k: v / dshots for k, v in fails.items()},
+                "pymatching_rebuilt_us_per_shot": 1e6 * t_ref / dshots,
+            }
+    out["seconds"]["decoders"] = time.perf_counter() - started
+
+    # Pure erasure: a decoder fails only where the fired parts support a
+    # logical that flips an observable, and there on half the shots.
+    started = time.perf_counter()
+    pshots = 20_000 if quick else 100_000
+    for name, c in {
+        "surface d=3, 3 rounds, p=0.04, pure erasure": q.surface_code_memory(3, 3, q.ErasureNoise(0.04, erasure_share=1.0)),
+        "repetition d=5, 5 rounds, p=0.05, pure erasure": q.repetition_code_memory(5, 5, q.ErasureNoise(0.05, erasure_share=1.0)),
+    }.items():
+        sc = stim.Circuit(c.to_stim())
+        heralds = herald_reference(sc)["heralds"]
+        hd = np.array(list(heralds), dtype=int)
+        det, flips = c.sample(pshots, seed=4)
+        actual = (flips.astype(np.uint64) << np.arange(flips.shape[1], dtype=np.uint64)).sum(axis=1)
+        decoders = {
+            "union_find": q.ConditionedDecoder(c.heralded_error_model(decompose=True), "union_find"),
+            "matching": q.ConditionedDecoder(c.heralded_error_model(decompose=True), "matching"),
+            "bposd": q.ConditionedDecoder(c.heralded_error_model(decompose=False), "bposd"),
+        }
+        failed = {k: dec.decode_batch(det) != actual for k, dec in decoders.items()}
+        supporting = np.array([supports_flip([e for k in hd[row[hd]] for e in heralds[int(k)][1]]) for row in det], dtype=bool)
+        sup = int(supporting.sum())
+        r = {"shots": pshots, "herald_detectors": len(hd), "base_errors": len(c.heralded_error_model().base),
+             "supporting_shots": sup}
+        for k, f in failed.items():
+            half = float(f[supporting].sum()) / max(sup, 1)
+            r[k] = {
+                "failures_elsewhere": int(f[~supporting].sum()),
+                "failure_fraction_on_supporting_shots": half,
+                "half_z_score": (half - 0.5) / math.sqrt(0.25 / sup) if sup else 0.0,
+                "logical_error_rate": float(f.mean()),
+            }
+        out["pure_erasure"][name] = r
+    out["seconds"]["pure_erasure"] = time.perf_counter() - started
+
+    # Parts above ½: a heralded Pauli channel's X part given its herald,
+    # (pX + pY)/t, beside X_ERROR at code capacity. PyMatching takes the
+    # negative weight ln((1 − p)/p) and applies the edge first; QSO applies
+    # such a part and decodes the rest with 1 − p, and its BP+OSD (OSD-0)
+    # equals ldpc given the same applied errors and probabilities.
+    started = time.perf_counter()
+    out["above_half"] = {}
+    ashots = 20_000 if quick else 50_000
+    for d, base, pauli in ((7, 0.08, (0.02, 0.18, 0.0, 0.0)), (5, 0.0, (0.0, 0.5, 0.0, 0.0))):
+        qs = " ".join(map(str, range(d)))
+        text = "\n".join(
+            [f"R {qs}", f"X_ERROR({base!r}) {qs}", "HERALDED_PAULI_CHANNEL_1(" + ", ".join(map(repr, pauli)) + f") {qs}"]
+            + [f"DETECTOR rec[-{d - k}]" for k in range(d)]
+            + [f"M {qs}"]
+            + [f"DETECTOR rec[-{d - k}] rec[-{d - k - 1}]" for k in range(d - 1)]
+            + [f"OBSERVABLE_INCLUDE(0) rec[-{d}]"]
+        ) + "\n"
+        name = f"repetition d={d}, code capacity, X_ERROR({base}), HERALDED_PAULI_CHANNEL_1{pauli}"
+        sc = stim.Circuit(text)
+        c = q.DetectorCircuit.from_stim(text)
+        ref = herald_reference(sc)
+        heralds = ref["heralds"]
+        hd = np.array(list(heralds), dtype=int)
+        ordinary = np.array([k for k in range(sc.num_detectors) if k not in heralds], dtype=int)
+        row_of = {int(k): i for i, k in enumerate(ordinary)}
+        det, obs = sc.compile_detector_sampler(seed=8).sample(ashots, separate_observables=True)
+        actual = obs[:, 0].astype(np.uint64)
+        sparse = q.ConditionedDecoder(c.heralded_error_model(decompose=True), "matching")
+        uf = q.ConditionedDecoder(c.heralded_error_model(decompose=True), "union_find")
+        osd0 = q.ConditionedDecoder(c.heralded_error_model(decompose=False), "bposd", osd="osd0", osd_order=0)
+        slots = osd0.slots()
+        H = np.zeros((len(ordinary), len(slots)), dtype=np.uint8)
+        for j, (_, dets, _) in enumerate(slots):
+            for k in dets:
+                H[row_of[k], j] = 1
+        col_obs = np.array([o for _, _, o in slots], dtype=np.uint64)
+        ldpc0 = LdpcBpOsd(H, error_rate=0.1, max_iter=50, bp_method="minimum_sum", ms_scaling_factor=0.625,
+                          osd_method="osd0", osd_order=0)
+        cache: dict = {}
+        fails = dict.fromkeys(("sparse_matching", "pymatching", "union_find", "bposd_osd0", "ldpc_osd0"), 0)
+        match_disagree = match_ties = osd0_disagree = 0
+        weight_diff = 0.0
+        for s in range(ashots):
+            row = det[s]
+            fired_h = tuple(int(k) for k in hd[row[hd]])
+            fired = [int(k) for k in ordinary[row[ordinary]]]
+            if fired_h not in cache:
+                edges = dict(ref["base"])
+                for k in fired_h:
+                    for eff, qq in heralds[k][1].items():
+                        xor_merge(edges, eff, qq)
+                m = pymatching.Matching()
+                certain = False
+                for (dets, o), p in edges.items():
+                    if p <= 0 or not dets:
+                        continue
+                    # A certain error (p = 1) gets a weight far below any
+                    # other path (its own weight would be −∞).
+                    certain |= p >= 1
+                    w = math.log((1 - p) / p) if p < 1 else -50.0
+                    faults = {k for k in range(64) if o >> k & 1}
+                    nodes = [row_of[k] for k in dets]
+                    if len(nodes) == 1:
+                        m.add_boundary_edge(nodes[0], fault_ids=faults, weight=w)
+                    else:
+                        m.add_edge(nodes[0], nodes[1], fault_ids=faults, weight=w)
+                m.ensure_num_fault_ids(1)
+                pri = np.array([edges.get((tuple(dets), o), 0.0) for _, dets, o in slots])
+                cache[fired_h] = (m, pri, certain)
+            m, pri, certain = cache[fired_h]
+            syn = np.zeros(len(ordinary), dtype=np.uint8)
+            syn[[row_of[k] for k in fired]] = 1
+            nd = m.num_detectors
+            assert not syn[nd:].any()
+            bits, w = m.decode(syn[:nd], return_weight=True) if m.num_edges else (np.zeros(1, dtype=np.uint8), 0.0)
+            preds = {"pymatching": int(bits[0]) if len(bits) else 0}
+            preds["sparse_matching"], ours_w = sparse.decode_with_weight(fired, list(fired_h))
+            # Weights compare only without certain errors (QSO's is then −∞).
+            shot_diff = abs(ours_w - w) / max(1.0, abs(w)) if not certain else 0.0
+            weight_diff = max(weight_diff, shot_diff)
+            match_disagree += preds["sparse_matching"] != preds["pymatching"]
+            match_ties += (preds["sparse_matching"] != preds["pymatching"] and not certain
+                           and shot_diff <= TOLERANCES["matching_weight"])
+            preds["union_find"] = uf.decode(fired, list(fired_h))
+            preds["bposd_osd0"] = osd0.decode(fired, list(fired_h))
+            # ldpc given PyMatching's rule: errors above ½ applied, the
+            # rest decoded with 1 − p.
+            applied = pri > 0.5
+            srow = (syn + H[:, applied].sum(axis=1)) % 2
+            flipped_obs = int(np.bitwise_xor.reduce(col_obs[applied], initial=np.uint64(0)))
+            if srow.any():
+                ldpc0.update_channel_probs(np.where(applied, 1 - pri, pri))
+                x = ldpc0.decode(srow.astype(np.uint8))
+                flipped_obs ^= int(np.bitwise_xor.reduce(col_obs[x.astype(bool)], initial=np.uint64(0)))
+            preds["ldpc_osd0"] = flipped_obs
+            osd0_disagree += preds["bposd_osd0"] != preds["ldpc_osd0"]
+            for key, v in preds.items():
+                fails[key] += v != int(actual[s])
+        out["above_half"][name] = {
+            "shots": ashots,
+            "herald_parts": [p for k in heralds for p in heralds[k][1].values()][:1],
+            "sparse_matching_max_relative_weight_difference": weight_diff,
+            "sparse_matching_disagreement_with_pymatching_not_tied": (match_disagree - match_ties) / ashots,
+            "sparse_matching_ties_with_pymatching": match_ties / ashots,
+            "bposd_osd0_disagreement_with_ldpc": osd0_disagree / ashots,
+            "logical_error_rates": {k: v / ashots for k, v in fails.items()},
+        }
+    out["seconds"]["above_half"] = time.perf_counter() - started
+
+    # Closed forms.
+    started = time.perf_counter()
+    for d in (3, 5, 7):
+        for p in (0.1, 0.5):
+            n_det = 2 * d - 1
+            text = "\n".join(
+                ["R " + " ".join(map(str, range(d))), f"HERALDED_ERASE({p!r}) " + " ".join(map(str, range(d)))]
+                + [f"DETECTOR rec[-{d - k}]" for k in range(d)]
+                + ["M " + " ".join(map(str, range(d)))]
+                + [f"DETECTOR rec[-{d - k}] rec[-{d - k - 1}]" for k in range(d - 1)]
+                + [f"OBSERVABLE_INCLUDE(0) rec[-{d}]"]
+            ) + "\n"
+            c = q.DetectorCircuit.from_stim(text)
+            assert c.n_detectors == n_det
+            expected = p**d / 2
+            r = {"expected": expected}
+            for method, decompose in (("union_find", True), ("matching", True), ("bposd", False)):
+                dec = q.ConditionedDecoder(c.heralded_error_model(decompose=decompose), method)
+                fail = 0.0
+                for erased in range(1 << d):
+                    e = [k for k in range(d) if erased >> k & 1]
+                    pe = p ** len(e) * (1 - p) ** (d - len(e))
+                    for pattern in range(1 << len(e)):
+                        x = [0] * d
+                        for i, k in enumerate(e):
+                            x[k] = pattern >> i & 1
+                        fired = [d + k for k in range(d - 1) if x[k] ^ x[k + 1]]
+                        if dec.decode(fired, e) != x[0]:
+                            fail += pe * 2.0 ** -len(e)
+                r[method] = fail
+                r[f"{method}_relative_difference"] = abs(fail - expected) / expected
+            out["closed_forms"][f"repetition d={d}, p={p}, heralded erasure, perfect readout"] = r
+    cshots = 20_000
+    for d in ((3, 5) if quick else (3, 5, 7, 9)):
+        text = surface_capacity_circuit(d, "0.5")
+        sc = stim.Circuit(text)
+        c = q.DetectorCircuit.from_stim(text)
+        det, obs = sc.compile_detector_sampler(seed=6 + d).sample(cshots, separate_observables=True)
+        r = {"expected": 0.25, "shots": cshots}
+        for method in ("union_find", "matching"):
+            rate = float(np.mean(q.ConditionedDecoder(c.heralded_error_model(), method).decode_batch(det) != obs[:, 0]))
+            r[method] = rate
+            r[f"{method}_z_score"] = (rate - 0.25) / math.sqrt(0.1875 / cshots)
+        out["closed_forms"][f"rotated surface d={d}, code capacity, p=1/2 erasure"] = r
+    out["seconds"]["closed_forms"] = time.perf_counter() - started
+    return out
+
+
+def herald_failures(r: dict) -> list[str]:
+    """Deviations of the heralded-erasure cross-validation (1.66) that
+    exceed TOLERANCES."""
+    failures = []
+    tol = TOLERANCES["error_model"]
+    for name, m in r["models"].items():
+        if m["error_mechanisms_only_one_side"] or not m["max_relative_probability_difference"] <= tol:
+            failures.append(f"heralded detector error model of {name} differs from Stim's: {m}")
+        if (not m["herald_detectors_equal"] or m["base_errors_only_one_side"] or m["herald_parts_only_one_side"]
+                or not max(m["base_max_relative_probability_difference"], m["herald_probability_max_relative_difference"],
+                           m["herald_parts_max_relative_probability_difference"]) <= tol):
+            failures.append(f"heralded split of {name} differs from the Stim reference: {m}")
+    for name, m in r["decomposed"].items():
+        if m["decomposed_errors_only_one_side"] or not m["decomposed_max_relative_probability_difference"] <= tol:
+            failures.append(f"decomposed heralded model of {name} differs from Stim's: {m}")
+    for name, m in r["rates"].items():
+        if not max(m["max_detector_rate_z_score"], m["max_herald_rate_z_score"]) <= TOLERANCES["detector_rate_z"]:
+            failures.append(f"detection-event or herald rates of {name} differ from Stim's: {m}")
+    for name, m in r["decoders"].items():
+        if m["bposd_columns_only_one_side"] or m["herald_parts_not_among_columns"] or m["fired_detectors_without_edges"]:
+            failures.append(f"conditioned decoders of {name} do not see the reference's errors: {m}")
+        if not m["sparse_matching_max_relative_weight_difference"] <= TOLERANCES["matching_weight"]:
+            failures.append(f"conditioned matching weights on {name} differ from PyMatching's: {m}")
+        if not m["sparse_matching_disagreement_with_pymatching_not_tied"] <= TOLERANCES["matching_disagreement"]:
+            failures.append(f"conditioned matching predictions on {name} differ from PyMatching's: {m}")
+        if not m["bposd_osd0_disagreement_with_ldpc"] <= TOLERANCES["bposd_min_sum_disagreement"]:
+            failures.append(f"conditioned BP+OSD (OSD-0) predictions on {name} differ from ldpc's: {m}")
+        if not m["bposd_osd_cs_logical_error_rate_z_score"] <= TOLERANCES["herald_rate_z"]:
+            failures.append(f"conditioned BP+OSD (OSD-CS) logical error rate on {name} differs from ldpc's: {m}")
+    for name, m in r.get("above_half", {}).items():
+        if not m["sparse_matching_max_relative_weight_difference"] <= TOLERANCES["matching_weight"]:
+            failures.append(f"conditioned matching weights on {name} differ from PyMatching's: {m}")
+        if not m["sparse_matching_disagreement_with_pymatching_not_tied"] <= TOLERANCES["matching_disagreement"]:
+            failures.append(f"conditioned matching predictions on {name} differ from PyMatching's: {m}")
+        if not m["bposd_osd0_disagreement_with_ldpc"] <= TOLERANCES["bposd_min_sum_disagreement"]:
+            failures.append(f"conditioned BP+OSD (OSD-0) predictions on {name} differ from ldpc's: {m}")
+        if m["herald_parts"][0] == 1.0 and any(m["logical_error_rates"].values()):
+            failures.append(f"a certain heralded X was not corrected on {name}: {m}")
+    for name, m in r["pure_erasure"].items():
+        for method in ("union_find", "matching", "bposd"):
+            v = m[method]
+            if v["failures_elsewhere"]:
+                failures.append(f"{method} failed on {name} where the erased set supports no logical: {v}")
+            if not abs(v["half_z_score"]) <= TOLERANCES["herald_rate_z"]:
+                failures.append(f"{method} on {name} does not fail on half the supporting shots: {v}")
+    for name, m in r["closed_forms"].items():
+        for method in ("union_find", "matching", "bposd"):
+            if f"{method}_relative_difference" in m and not m[f"{method}_relative_difference"] <= TOLERANCES["herald_closed_form"]:
+                failures.append(f"{method} on {name} misses the closed form p^d/2: {m}")
+            if f"{method}_z_score" in m and not abs(m[f"{method}_z_score"]) <= TOLERANCES["herald_rate_z"]:
+                failures.append(f"{method} on {name} misses the closed form 1/4: {m}")
+    return failures
 
 
 def stim_parts(dem) -> dict:
@@ -906,9 +1804,59 @@ def chemistry_vs_pyscf() -> dict:
         theirs_cas = cas.kernel()[0]
         ours_cas = ours.molecular_integrals(frozen=frozen, active=active).fci_energies()[0]
         energy_err = max(energy_err, abs(ours_cas - theirs_cas))
+    # MP2, CCSD and (T) on molecules the unit tests do not use (1.62):
+    # RHF closed shells, UHF and ROHF open shells, with frozen cores.
+    from pyscf import cc, mp
+    from pyscf.cc import ccsd_t, uccsd_t
+
+    correlation_err = 0.0
+    for atoms, mult, basis, kind, frozen in (
+        (water, 1, "6-31g*", "rhf", 1),
+        (ammonia, 1, "cc-pvdz", "rhf", 1),
+        ("C 0 0 0; O 0 0 1.128", 1, "cc-pvdz", "rhf", 2),
+        ("H 0 0 0; F 0 0 0.917", 1, "6-31g*", "rhf", 0),
+        ("H 0 0 0; Cl 0 0 1.2746", 1, "6-31g", "rhf", 5),
+        ("C 0 0 0.1; H 0 0.99 -0.5; H 0 -0.99 -0.5", 3, "6-31g", "uhf", 1),
+        ("N 0 0 0; O 0 0 1.151", 2, "6-31g", "uhf", 2),
+        ("C 0 0 0.1; H 0 0.99 -0.5; H 0 -0.99 -0.5", 3, "6-31g", "rohf", 1),
+        ("N 0 0 0; O 0 0 1.151", 2, "6-31g", "rohf", 2),
+    ):
+        m = q.Molecule(atoms, 0, mult)
+        mol = pyscf_molecule(m, basis)
+        mf = {"rhf": scf.RHF, "uhf": scf.UHF, "rohf": scf.ROHF}[kind](mol)
+        # PySCF's UHF of NO needs over a hundred cycles to reach the
+        # gradient; MP2 moves with the orbitals at first order (10⁻⁸ Ha at
+        # PySCF's default 50 cycles), the CC energies hardly.
+        mf.conv_tol = 1e-13
+        mf.conv_tol_grad = 1e-10
+        mf.max_cycle = 1000
+        mf.kernel()
+        assert mf.converged, (atoms, kind)
+        ours = q.hartree_fock(
+            m, basis, unrestricted=kind == "uhf", restricted_open=kind == "rohf",
+            energy_tolerance=1e-12, gradient_tolerance=1e-10,
+        )
+        energy_err = max(energy_err, abs(ours.energy - mf.e_tot))
+        pyscf_cc = cc.CCSD(mf).set(frozen=frozen or None, conv_tol=1e-12, conv_tol_normt=1e-10, max_cycle=200)
+        pyscf_cc.kernel()
+        assert pyscf_cc.converged, (atoms, kind)
+        if kind == "rohf":
+            mine = ours.ccsd(frozen)
+            correlation_err = max(correlation_err, abs(mine["correlation"] - pyscf_cc.e_corr))
+            continue
+        pt = mp.MP2(mf).set(frozen=frozen or None).kernel()[0]
+        triples = (ccsd_t if kind == "rhf" else uccsd_t).kernel(pyscf_cc, pyscf_cc.ao2mo(), verbose=0)
+        mine_t = ours.ccsd_t(frozen)
+        correlation_err = max(
+            correlation_err,
+            abs(ours.mp2(frozen)["correlation"] - pt),
+            abs(mine_t["ccsd"]["correlation"] - pyscf_cc.e_corr),
+            abs(mine_t["triples"] - triples),
+        )
     return {
         "integral_max_difference": integral_err,
         "energy_max_difference": energy_err,
+        "correlation_max_difference": correlation_err,
     }
 
 TOLERANCES = {
@@ -942,10 +1890,18 @@ TOLERANCES = {
     # Two-pass matching: the first pass's shortest paths may break ties
     # differently from PyMatching's, so a few shots reweight other edges.
     "correlated_disagreement": 1e-3,
+    # Heralded erasure (1.66): exact enumerations against p^d/2 (sums of
+    # a few hundred products of powers of p), and |z| of sampled rates
+    # against ¼, ½ and between two OSD-CS decoders.
+    "herald_closed_form": 1e-12,
+    "herald_rate_z": 5.0,
     # Same geometries in bohr: integrals to rounding, energies to the
     # convergence of both SCF codes.
     "integral": 1e-12,
     "scf_energy": 1e-9,
+    # MP2, CCSD and (T) correlation energies: both CCSD codes converged to
+    # 10⁻¹⁰ in the energy (1.62's plan asks for 10⁻⁸ hartree).
+    "correlation_energy": 1e-8,
     # QAOA energy and gradient at 22–26 qubits, relative to |⟨C⟩|: double
     # precision against each other to rounding of 2^n-term sums; QSO's
     # single precision against double (measured up to 1.1·10⁻⁸ for the
@@ -966,6 +1922,48 @@ TOLERANCES = {
     "generalised_bath_coherence": 1e-6,
     "redfield_expectation": 1e-7,
     "qaoa_single": 1e-5,
+    # Transport to a trap (1.63), efficiency absolute, mean arrival time
+    # relative, against exact rationals and closed forms (SymPy; measured
+    # 2·10⁻¹⁴ and 4·10⁻¹⁴) and QuTiP's liouvillian solved by sparse LU
+    # (measured 1.7·10⁻¹³ on FMO without dephasing, condition 9·10⁴, and
+    # 3·10⁻¹⁴); QSO's GMRES stops at its own residual tolerance.
+    "transport_efficiency": 1e-11,
+    "transport_arrival": 1e-10,
+    # QuTiP's mesolve at atol 1e-13, rtol 1e-11, stopped when less than
+    # 10⁻¹² is left in the system: measured 6.7·10⁻¹³ in η and 6.8·10⁻¹¹
+    # in τ.
+    "transport_mesolve": 1e-9,
+    # The dimer's dephasing rate of highest efficiency (exactly 39/20), a
+    # golden-section search on a flat maximum: measured 1.3·10⁻⁷.
+    "transport_best_rate": 1e-6,
+    # Pauli propagation (1.64): values against Aer's state vector of the
+    # light cone (2^26 amplitudes at 7 steps; Aer and obp agree to
+    # 1.8·10⁻¹⁴); the Heisenberg operator string for string against
+    # qiskit-addon-obp, which trims |c| ≤ 10⁻¹⁵ after every gate (measured
+    # 6.3·10⁻¹⁵ at θ_h = 0.3 and 5 steps, 134 744 strings each); noisy
+    # values against obp and Aer's density matrix (Aer against an
+    # independent NumPy density matrix: 1.5·10⁻¹⁵).
+    "propagation_value": 1e-10,
+    "propagation_coefficient": 1e-13,
+    "propagation_noisy": 1e-12,
+    # Radical pairs (1.65): yields, absolute. Closed forms of the
+    # exponential model; QSO's Hamiltonian against RadicalPy's matrices
+    # (relative); RadicalPy's HilbertSimulation trapezoid, Richardson-
+    # extrapolated from dt = 1/(2000k) and 1/(10000k) (its error
+    # (k·dt)²/12 leaves 1.2·10⁻¹² of fourth order); its quadrature sums
+    # against their exact geometric sums; exact solves of RadicalPy's own
+    # Liouvillian; CIDNP (P_α − P_β ≈ 0.1, absolute) against
+    # experiments.cidnp and the cancellation of the singlet and escape
+    # products; QuTiP's mesolve at atol 10⁻¹⁴, rtol 10⁻¹² (yields and
+    # products' ⟨I_z⟩); Φ_S + Φ_T + Φ_E = 1.
+    "radical_pair_closed_form": 1e-13,
+    "radical_pair_hamiltonian": 1e-12,
+    "radical_pair_radicalpy_yield": 5e-12,
+    "radical_pair_radicalpy_quadrature": 1e-12,
+    "radical_pair_liouville_yield": 1e-12,
+    "radical_pair_cidnp": 1e-14,
+    "radical_pair_mesolve": 1e-12,
+    "radical_pair_sum": 1e-13,
 }
 
 
@@ -1442,6 +2440,1188 @@ def redfield_vs_qutip() -> dict:
     return out
 
 
+def node_class(u: int) -> str:
+    """The class of node u of K_N in transport_vs_qutip: start 0, trap 1, the rest."""
+    return "s" if u == 0 else ("t" if u == 1 else "r")
+
+
+def qso_transport(H, start, traps, loss, dephasing, kind="dense", **extra) -> dict:
+    """QSO's transport to a trap (1.63) for one case of transport_vs_qutip.
+
+    `kind` picks the path: "dense" (`DephasingWalk` on the graph whose −A
+    carries H's off-diagonal and whose site energies are H's diagonal),
+    "orbital" (K_N with the stabiliser of nodes 0 and 1: `extra` holds N
+    and the class parameters) or "hypercube" (`extra` holds d and the
+    energies and losses by Hamming weight; trap at the antipode, κ = 1).
+    """
+    import metatron_qso as q
+
+    if kind == "orbital":  # K_N; Python's edge cap allows N ≤ 2896
+        N, p = extra["N"], extra["params"]
+        per_node = lambda key: [float(p[key][node_class(u)]) for u in range(N)]  # noqa: E731
+        sym = [[0, 1, 3, 2] + list(range(4, N)), [0, 1] + list(range(3, N)) + [2]]
+        w = q.SymmetricOpenWalk(q.Graph.complete(N), "adjacency", -float(p["J"]), symmetries=sym,
+                                site_energies=per_node("eps"), traps=[(1, float(p["kappa"]))],
+                                losses=per_node("Gamma"), node_dephasing=per_node("gamma"))
+        return w.transport(0)
+    if kind == "hypercube":
+        d = extra["d"]
+        w = q.HypercubeOpenWalk(d, 1.0, site_energies=extra["energies"], losses=extra["losses"], traps=[(d, 1.0)])
+        return w.transport()
+    return transport_walk(H, traps, loss, dephasing).transport(start)
+
+
+def transport_walk(H, traps, loss, dephasing):
+    """QSO's `DephasingWalk` with Hamiltonian H (real symmetric)."""
+    import metatron_qso as q
+
+    H = np.asarray(H, dtype=float)
+    n = len(H)
+    edges = [(i, j) for i in range(n) for j in range(i + 1, n) if H[i, j] != 0.0]
+    g = q.Graph.from_edges(n, edges, weights=[-float(H[i, j]) for i, j in edges])  # H = −A off the diagonal
+    return q.DephasingWalk(g, "adjacency", 1.0, site_energies=[float(e) for e in np.diag(H)],
+                           traps=list(traps.items()), losses=[float(v) for v in loss],
+                           node_dephasing=[float(v) for v in dephasing])
+
+
+def transport_vs_qutip(quick: bool) -> dict:
+    """Transport to a trap (1.63) against QuTiP and SymPy.
+
+    The model: H_eff = H − iΣ_t κ_t P_t − (i/2)Σ_j Γ_j P_j and dephasing
+    √γ_j P_j; a trap feeds its sink at 2κ_t ρ_tt, a node loses Γ_j ρ_jj;
+    η = 2Σ_t κ_t X_tt and τ = 2Σ_t κ_t Y_tt/η with X = ∫ρ dt, Y = ∫tρ dt.
+    QuTiP gets the system plus a sink and a loss level and the collapse
+    operators √(2κ_t)|sink⟩⟨t|, √Γ_j|loss⟩⟨j|, √γ_j|j⟩⟨j|, built here. Two
+    QuTiP routes: ``liouvillian`` restricted to the system block (the sink
+    and loss levels only receive) with two sparse solves, L X = −ρ0 and
+    L Y = −X; and ``mesolve`` until less than 10⁻¹² of the population is
+    left in the system (the horizon from the slowest decay rate, checked
+    by SciPy's exponential of the same block), with an accumulator level
+    whose row, added to QuTiP's Liouvillian, integrates t·dp_sink/dt along
+    with the state: η = p_sink(T), τ = acc(T)/η. SymPy gives exact rationals:
+    the detuned dimer (η = 32000/38881, τ = 139260/38881 at dephasing 1;
+    highest efficiency 800/963 at rate 39/20), and K_N on the ten orbitals
+    of the stabiliser of start and trap (orbits on ordered node pairs ss,
+    tt, st, ts, sr, rs, tr, rt, rr, rq), with site energies, losses and
+    dephasing constant on {s}, {t} and the rest, the reduced generator
+    built from the orbit sums and checked against SymPy's solve of the full
+    Liouvillian at N = 4–6. Closed forms on K_N without loss (Caruso et
+    al.): η = 1/(N − 1) without dephasing, 1/(N − 2) with dephasing at one
+    other node, 1 with dephasing at every node. Compared: QSO's dense
+    (`DephasingWalk`), orbital (`SymmetricOpenWalk`, K_64 and in the full
+    run K_1024) and hypercube (`HypercubeOpenWalk`, trap at the antipode,
+    against QuTiP on the full cube) solves, and its best dephasing rate.
+
+    Runs in a child process pinned to one thread (`--transport-only`):
+    QuTiP's data layer starts OpenMP threads on these tiny matrices (the
+    quick run, unpinned on an idle 4-core machine, used 19 s of CPU in
+    7.6 s; pinned, 7.5 s in 7.3 s), which compete with any other load.
+    """
+    import qutip as qt
+    import scipy.linalg
+    import scipy.sparse
+    import scipy.sparse.linalg
+    import sympy as sp
+    from sympy.polys.matrices import DomainMatrix
+
+    started = time.perf_counter()
+    R = sp.Rational
+    # QuTiP 5 normalises mesolve's states by default: the system loses
+    # population into the sink, so that is switched off.
+    opts = {"atol": 1e-13, "rtol": 1e-11, "nsteps": 10**8, "normalize_output": False}
+
+    def levels(H, start, traps, loss, dephasing, extra=0):
+        n = len(H)
+        d = n + 2 + extra
+        ket = [qt.basis(d, j) for j in range(d)]
+        h = np.zeros((d, d), complex)
+        h[:n, :n] = H
+        c_ops = [math.sqrt(2 * k) * ket[n] * ket[t].dag() for t, k in traps.items()]
+        c_ops += [math.sqrt(g) * ket[n + 1] * ket[j].dag() for j, g in enumerate(loss) if g > 0]
+        c_ops += [math.sqrt(g) * ket[j] * ket[j].dag() for j, g in enumerate(dephasing) if g > 0]
+        return qt.Qobj(h), c_ops, ket[start] * ket[start].dag(), ket, d
+
+    def liouville(H, start, traps, loss, dephasing):
+        """QuTiP's liouvillian, system block: eta, tau, the block (dense)."""
+        h, c_ops, rho0, ket, d = levels(H, start, traps, loss, dephasing)
+        n = len(H)
+        full = qt.liouvillian(h, c_ops).to("csr").data.as_scipy().tocsr()
+        idx = np.array([i + d * j for j in range(n) for i in range(n)])
+        block = full[idx][:, idx].tocsc()
+        lu = scipy.sparse.linalg.splu(block)
+        b = np.zeros(n * n, complex)
+        b[start + n * start] = 1
+        x = lu.solve(-b)
+        y = lu.solve(-x)
+        # QuTiP's own sink row (a list index: SciPy 1.18 sparse arrays give
+        # a 1-d row for a scalar index).
+        sink = full[[n + d * n]][:, idx]
+        eta = float((sink @ x)[0].real)
+        return eta, float((sink @ y)[0].real) / eta, block.toarray(), b
+
+    def horizon(block, b, remain=1e-12):
+        n = int(round(math.sqrt(len(b))))
+        tr = lambda v: float(np.trace(v.reshape((n, n), order="F")).real)  # noqa: E731
+        left = lambda T: tr(scipy.linalg.expm(block * T) @ b)  # noqa: E731
+        T = math.log(1 / remain) / float(-np.linalg.eigvals(block).real.max())
+        while left(T) >= remain:
+            T *= 1.1
+        return T, left(T)
+
+    def mesolve(H, start, traps, loss, dephasing, T):
+        h, c_ops, rho0, ket, d = levels(H, start, traps, loss, dephasing, extra=1)
+        n = len(H)
+        L = qt.liouvillian(h, c_ops)
+        acc = scipy.sparse.lil_matrix((d * d, d * d), dtype=complex)
+        for t, k in traps.items():
+            acc[(n + 2) * (d + 1), t * (d + 1)] = 2 * k  # d acc/dt = t · Σ 2κ ρ_tt
+        gen = qt.QobjEvo([L, [qt.Qobj(acc.tocsr(), dims=L.dims), lambda t: t]])
+        P = lambda j: ket[j] * ket[j].dag()  # noqa: E731
+        stiff = max(list(dephasing) + [0.0]) * T > 1e5 or T > 2000
+        res = qt.mesolve(gen, rho0, [0.0, T], e_ops=[P(n), P(n + 2)],
+                         options={**opts, "method": "bdf" if stiff else "adams"})
+        ps, a = (float(np.asarray(e)[-1].real) for e in res.expect)
+        return ps, a / ps
+
+    def exact_solve(M, b):
+        A, B = DomainMatrix.from_Matrix(M).unify(DomainMatrix.from_Matrix(b))
+        A = A.to_field()
+        return A.lu_solve(B.convert_to(A.domain)).to_Matrix()
+
+    def exact_full(H, start, traps, loss, dephasing):
+        """SymPy on the full Liouvillian (rational parameters)."""
+        S = sp.nsimplify
+        H = sp.Matrix(H).applyfunc(S)
+        traps = {t: S(k) for t, k in traps.items()}
+        loss, dephasing = [S(v) for v in loss], [S(v) for v in dephasing]
+        n = H.shape[0]
+        a = [loss[j] / 2 + traps.get(j, 0) for j in range(n)]
+        L = sp.zeros(n * n, n * n)
+        for u in range(n):
+            for v in range(n):
+                r = u + n * v
+                for w in range(n):
+                    L[r, w + n * v] += -sp.I * H[u, w]
+                    L[r, u + n * w] += sp.I * H[w, v]
+                L[r, r] += -(a[u] + a[v]) - (0 if u == v else (dephasing[u] + dephasing[v]) / 2)
+        b = sp.zeros(n * n, 1)
+        b[start + n * start] = 1
+        x = exact_solve(L, -b)
+        y = exact_solve(L, -x)
+        eta = sum(2 * k * x[t + n * t] for t, k in traps.items())
+        return sp.nsimplify(eta), sp.nsimplify(sum(2 * k * y[t + n * t] for t, k in traps.items()) / eta)
+
+    ORB = ["ss", "tt", "st", "ts", "sr", "rs", "tr", "rt", "rr", "rq"]
+
+    def exact_orbitals(m, p):
+        """K_N, N = m + 2, on the ten orbitals: (L X)_uv = −i(ε_u − ε_v)x_uv
+        − iJ(S_col(v) − S_row(u)) − (a_u + a_v + [u≠v](γ_u + γ_v)/2) x_uv,
+        S_col, S_row the column and row sums of X written in orbitals."""
+        S = sp.nsimplify
+        p = {key: ({c: S(v) for c, v in val.items()} if isinstance(val, dict) else S(val)) for key, val in p.items()}
+        k = {o: i for i, o in enumerate(ORB)}
+
+        def row(**c):
+            r = [0] * 10
+            for o, v in c.items():
+                r[k[o]] += v
+            return r
+
+        col = {"s": row(ss=1, ts=1, rs=m), "t": row(st=1, tt=1, rt=m), "r": row(sr=1, tr=1, rr=1, rq=m - 1)}
+        rw = {"s": row(ss=1, st=1, sr=m), "t": row(ts=1, tt=1, tr=m), "r": row(rs=1, rt=1, rr=1, rq=m - 1)}
+        a = {c: p["Gamma"][c] / 2 + (p["kappa"] if c == "t" else 0) for c in "str"}
+        M = sp.zeros(10, 10)
+        for o in ORB:
+            u, v, i = o[0], ("r" if o[1] == "q" else o[1]), k[o]
+            diag = o in ("ss", "tt", "rr")
+            if not diag and o != "rq":
+                M[i, i] += -sp.I * (p["eps"][u] - p["eps"][v])
+            for j in range(10):
+                M[i, j] += -sp.I * p["J"] * (col[v][j] - rw[u][j])
+            M[i, i] += -(a[u] + a[v]) - (0 if diag else (p["gamma"][u] + p["gamma"][v]) / 2)
+        b = sp.zeros(10, 1)
+        b[0] = 1
+        x = exact_solve(M, -b)
+        y = exact_solve(M, -x)
+        eta = 2 * p["kappa"] * x[1]
+        return sp.nsimplify(eta), sp.nsimplify(2 * p["kappa"] * y[1] / eta)
+
+    def complete(N, p):
+        cls = [node_class(u) for u in range(N)]
+        H = float(p["J"]) * (np.ones((N, N)) - np.eye(N)) + np.diag([float(p["eps"][c]) for c in cls])
+        loss = [float(p["Gamma"][c]) for c in cls]
+        deph = [float(p["gamma"][c]) for c in cls]
+        return H, 0, {1: float(p["kappa"])}, loss, deph
+
+    diffs = {"exact": [0.0, 0.0], "liouvillian": [0.0, 0.0], "mesolve": [0.0, 0.0]}
+    out: dict = {}
+
+    def record(name, ref, eta, tau, got):
+        de = abs(got["efficiency"] - eta)
+        dt = abs(got["arrival_time"] / tau - 1)
+        diffs[ref][0] = max(diffs[ref][0], de)
+        diffs[ref][1] = max(diffs[ref][1], dt)
+        out.setdefault(name, {})[ref] = {"efficiency": eta, "arrival_time": tau,
+                                         "efficiency_difference": de, "relative_arrival_difference": dt}
+
+    # 1. The detuned dimer (units of the hopping): exact, liouvillian, mesolve.
+    dimer = np.array([[3.0, 1.0], [1.0, 0.0]])
+    for g in ([0, 1, 100] if quick else [0, 1, 3, 10, 100]):
+        eta_x, tau_x = exact_full(sp.Matrix([[3, 1], [1, 0]]), 0, {1: 1}, [R(1, 20)] * 2, [g, g])
+        args = (dimer, 0, {1: 1.0}, [0.05, 0.05], [float(g)] * 2)
+        got = qso_transport(*args)
+        name = f"dimer, dephasing {g}"
+        record(name, "exact", float(eta_x), float(tau_x), got)
+        eta_l, tau_l, block, b = liouville(*args)
+        record(name, "liouvillian", eta_l, tau_l, got)
+        T, left = horizon(block, b)
+        eta_m, tau_m = mesolve(*args, T)
+        record(name, "mesolve", eta_m, tau_m, got)
+        out[name].update({"exact": str(eta_x), "exact_arrival_time": str(tau_x), "horizon": T, "left": left})
+    best = transport_walk(dimer, {1: 1.0}, [0.05, 0.05], [0.0, 0.0]).optimal_dephasing(0, 0.01, 100.0)
+    out["dimer best rate"] = {"qso": best["rate"], "qso_efficiency": best["efficiency"], "exact": "39/20",
+                              "efficiency_at_best": "800/963"}
+    best_diff = abs(best["rate"] / 1.95 - 1)
+
+    # 2. K_N on the ten orbitals (with loss: regular), against SymPy: QSO's
+    # dense solve up to 64 nodes, its orbital solve at 64 (and 1024).
+    params = {
+        "uniform": {"J": -1, "kappa": 1, "eps": dict(s=0, t=0, r=0), "Gamma": dict(s=R(1, 20), t=R(1, 20), r=R(1, 20)),
+                    "gamma": dict(s=1, t=1, r=1)},
+        "classes": {"J": -1, "kappa": R(3, 2), "eps": dict(s=R(1, 2), t=-1, r=R(1, 4)),
+                    "Gamma": dict(s=R(1, 10), t=R(1, 50), r=R(1, 20)), "gamma": dict(s=R(1, 2), t=2, r=1)},
+    }
+    reduction = 0.0
+    for label, p in params.items():
+        for N in ([4, 7, 64] if quick else [4, 5, 6, 7, 8, 9, 64, 1024]):
+            eta_x, tau_x = exact_orbitals(N - 2, p)
+            if N <= 6:  # the reduction against SymPy on the full Liouvillian
+                cls = [node_class(u) for u in range(N)]
+                Hs = sp.Matrix([[p["eps"][cls[u]] if u == v else p["J"] for v in range(N)] for u in range(N)])
+                full = exact_full(Hs, 0, {1: p["kappa"]}, [p["Gamma"][c] for c in cls], [p["gamma"][c] for c in cls])
+                reduction = max(reduction, float(abs(full[0] - eta_x)), float(abs(full[1] - tau_x)))
+            if N >= 64:
+                name = f"K{N} {label}, orbitals"
+                record(name, "exact", float(eta_x), float(tau_x),
+                       qso_transport(None, 0, {1: p["kappa"]}, None, None, kind="orbital", N=N, params=p))
+                out[name]["exact_efficiency"] = str(eta_x)
+            if N > 64:
+                continue
+            args = complete(N, p)
+            got = qso_transport(*args)
+            name = f"K{N} {label}"
+            record(name, "exact", float(eta_x), float(tau_x), got)
+            if N == 5:
+                eta_l, tau_l, block, b = liouville(*args)
+                record(name, "liouvillian", eta_l, tau_l, got)
+                T, _ = horizon(block, b)
+                eta_m, tau_m = mesolve(*args, T)
+                record(name, "mesolve", eta_m, tau_m, got)
+            out[name]["exact_efficiency"] = str(eta_x)
+
+    # 3. K_N without loss: closed forms (Caruso et al.) and SymPy's bright
+    # subspace: τ = (N² − 2N + 3)/(2(N − 1)) without dephasing (κ = 1),
+    # N(N + 2)/4 with dephasing 1 everywhere; the rest is dark.
+    closed = 0.0
+    for N in ([5] if quick else range(4, 10)):
+        H = -(np.ones((N, N)) - np.eye(N))
+        for deph, eta, tau in [
+            ([0.0] * N, 1 / (N - 1), (N * N - 2 * N + 3) / (2 * (N - 1))),
+            ([0.0, 0.0, 1.0] + [0.0] * (N - 3), 1 / (N - 2), None),
+            ([1.0] * N, 1.0, N * (N + 2) / 4),
+        ]:
+            got = qso_transport(H, 0, {1: 1.0}, [0.0] * N, deph)
+            closed = max(closed, abs(got["efficiency"] - eta), abs(got["arrival_time"] / tau - 1) if tau else 0.0,
+                         abs(got["dark"] - (1 - eta)))
+    out["complete graphs without loss"] = {"max_difference_from_closed_forms": closed}
+    diffs["exact"][0] = max(diffs["exact"][0], closed)
+
+    # 4. Random weighted graphs with site energies (seeded).
+    for seed in ([1, 2] if quick else range(1, 9)):
+        rng = np.random.default_rng(seed)
+        n = 5 + (seed - 1) // 2
+        while True:  # connected
+            A = np.triu((rng.random((n, n)) < 0.6).astype(float), 1)
+            A = A + A.T
+            if np.all(scipy.linalg.expm(A)[0] > 0):
+                break
+        W = np.triu(A * rng.uniform(0.3, 1.5, (n, n)), 1)
+        H = -(W + W.T) + np.diag(rng.uniform(-1.0, 1.0, n))
+        traps = {n - 1: float(rng.uniform(0.5, 2.0))}
+        if seed % 2 == 0:
+            traps[n - 2] = float(rng.uniform(0.2, 1.0))
+        loss = list(rng.uniform(0.0, 0.1, n))
+        deph = list(rng.uniform(0.0, 2.0, n) * (rng.random(n) < 0.7))
+        args = (H, 0, traps, loss, deph)
+        got = qso_transport(*args)
+        eta_l, tau_l, block, b = liouville(*args)
+        name = f"random graph {seed} ({n} nodes)"
+        record(name, "liouvillian", eta_l, tau_l, got)
+        T, _ = horizon(block, b)
+        eta_m, tau_m = mesolve(*args, T)
+        record(name, "mesolve", eta_m, tau_m, got)
+
+    # 5. FMO (Adolphs & Renger 2006, C. tepidum, as tabulated by Sarovar et
+    # al. 2010 and Kreisbeck et al. 2011), ps: trap BChl 3 (κ = 1/ps),
+    # loss 1/ns, uniform dephasing; start BChl 1. A tutorial input.
+    fmo = np.array([
+        [12410.0, -87.7, 5.5, -5.9, 6.7, -13.7, -9.9], [-87.7, 12530.0, 30.8, 8.2, 0.7, 11.8, 4.3],
+        [5.5, 30.8, 12210.0, -53.5, -2.2, -9.6, 6.0], [-5.9, 8.2, -53.5, 12320.0, -70.7, -17.0, -63.3],
+        [6.7, 0.7, -2.2, -70.7, 12480.0, 81.1, -1.3], [-13.7, 11.8, -9.6, -17.0, 81.1, 12630.0, 39.7],
+        [-9.9, 4.3, 6.0, -63.3, -1.3, 39.7, 12440.0]])
+    cm = 2 * math.pi * 2.99792458e-2  # 1/cm in rad/ps
+    H = (fmo - np.trace(fmo) / 7 * np.eye(7)) * cm
+    for g in ([10.0] if quick else [0.0, 1.0, 10.0, 300 * cm, 100.0]):
+        args = (H, 0, {2: 1.0}, [1e-3] * 7, [g] * 7)
+        got = qso_transport(*args)
+        eta_l, tau_l, block, b = liouville(*args)
+        name = f"FMO, dephasing {g:.4g}/ps"
+        record(name, "liouvillian", eta_l, tau_l, got)
+        out[name]["condition"] = got["condition"]
+        if g > 0:  # without dephasing the horizon is 2.6·10⁴ ps: no mesolve
+            T, _ = horizon(block, b)
+            eta_m, tau_m = mesolve(*args, T)
+            record(name, "mesolve", eta_m, tau_m, got)
+            out[name]["horizon_ps"] = T
+
+    # 6. Hypercube, trap at the antipode, no dephasing: QSO's solve on the
+    # orbitals against QuTiP on the full cube (energies, losses by weight).
+    for d in ([3] if quick else [3, 4, 5]):
+        n = 1 << d
+        A = np.zeros((n, n))
+        for u in range(n):
+            for k in range(d):
+                A[u, u ^ (1 << k)] = 1.0
+        w = np.array([bin(u).count("1") for u in range(n)])
+        eps = 0.3 * np.arange(d + 1) - 0.1 * np.arange(d + 1) ** 2
+        loss = 0.02 + 0.01 * np.arange(d + 1)
+        args = (-A + np.diag(eps[w]), 0, {n - 1: 1.0}, list(loss[w]), [0.0] * n)
+        eta_l, tau_l, _, _ = liouville(*args)
+        record(f"hypercube Q{d}", "liouvillian", eta_l, tau_l,
+               qso_transport(*args, kind="hypercube", d=d, energies=list(eps), losses=list(loss)))
+
+    return {
+        **out,
+        "max_efficiency_difference_exact": diffs["exact"][0],
+        "max_relative_arrival_difference_exact": diffs["exact"][1],
+        "max_efficiency_difference_liouvillian": diffs["liouvillian"][0],
+        "max_relative_arrival_difference_liouvillian": diffs["liouvillian"][1],
+        "max_efficiency_difference_mesolve": diffs["mesolve"][0],
+        "max_relative_arrival_difference_mesolve": diffs["mesolve"][1],
+        "orbital_reduction_difference_exact": reduction,
+        "best_rate_relative_difference": best_diff,
+        "seconds": time.perf_counter() - started,
+    }
+
+
+def transport_in_child(quick: bool) -> dict:
+    """transport_vs_qutip in a child process pinned to one thread (pinning
+    this process would skew the other frameworks' timings)."""
+    env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+    cmd = [sys.executable, str(Path(__file__)), "--transport-only"] + (["--quick"] if quick else [])
+    res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if res.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[1:])} failed:\n{res.stderr}")
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+# ----------------------------------------------------------------------------
+# Pauli propagation (1.64): Stim, Qiskit Aer and qiskit-addon-obp on the
+# kicked Ising circuits of Kim et al. on heavy_hex(7) (frameworks.py).
+
+# Pauli–Lindblad layers scaled by these factors G (in order) after every RZZ
+# layer: noiseless (0), amplified, inverted (PEC's limit), and amplified then
+# inverted, which must give the noiseless value.
+PROPAGATION_SCALES = ([0.0], [1.0], [1.5], [2.0], [-1.0], [1.0, -1.0])
+
+
+def kim_noise_model(n: int, colours: list, kind: str) -> list:
+    """Sparse Pauli–Lindblad noise after the RZZ layer of each colour, as a
+    list per colour of (qubits, Qiskit labels, rates). "uniform": 10⁻³ on
+    X, Y and Z of every qubit, 2·10⁻⁴ on XX and 5·10⁻⁴ on ZZ of every edge
+    of the layer; "seeded": X, Y and Z on every qubit (rates uniform in
+    [10⁻⁴, 2·10⁻³]) and the nine weight-2 Paulis on every edge of the layer
+    (uniform in [10⁻⁴, 10⁻³]), seed 1640. A Qiskit label's last letter
+    acts on the first qubit."""
+    rng = np.random.default_rng(1640)
+    one = ["X", "Y", "Z"]
+    two = [a + b for a in "XYZ" for b in "XYZ"]
+    model = []
+    for edges in colours:
+        if kind == "uniform":
+            terms = [((q,), one, np.full(3, 1e-3)) for q in range(n)]
+            terms += [(e, ["XX", "ZZ"], np.array([2e-4, 5e-4])) for e in edges]
+        else:
+            terms = [((q,), one, rng.uniform(1e-4, 2e-3, 3)) for q in range(n)]
+            terms += [(e, two, rng.uniform(1e-4, 1e-3, 9)) for e in edges]
+        model.append(terms)
+    return model
+
+
+def kim_timeline(n: int, colours: list, steps: int, theta_h: float, scales=()) -> list:
+    """The kicked Ising circuit in time order: ("gates", operations) per
+    layer and, after the RZZ layer of colour k, ("noise", k, G) for each G
+    in `scales`."""
+    out = []
+    for i, ops in enumerate(fw.kicked_ising_layers(n, colours, steps, theta_h)):
+        out.append(("gates", ops))
+        k = i % (1 + len(colours)) - 1
+        if k >= 0:
+            out += [("noise", k, G) for G in scales]
+    return out
+
+
+def qso_kicked_ising(n: int, timeline: list, model=None, **options) -> tuple[dict, dict, float]:
+    """⟨Z_{n//2}⟩ by metatron_qso.propagate (OpenQASM per gate layer,
+    (rates, factor) per noise layer): the result, the Heisenberg operator
+    as {label: coefficient} and the seconds of the call."""
+    import metatron_qso as q
+
+    items = []
+    for item in timeline:
+        if item[0] == "gates":
+            items.append(fw.qasm2(n, item[1]))
+            continue
+        _, k, G = item
+        rates = [
+            (float(r), fw.pauli_label((qb, lab[len(qs) - 1 - pos]) for pos, qb in enumerate(qs)))
+            for qs, labels, rr in model[k]
+            for lab, r in zip(labels, rr)
+        ]
+        items.append((rates, float(G)))
+    t = time.perf_counter()
+    r = q.propagate(items, f"Z{n // 2}", n_qubits=n, return_operator=True, **options)
+    seconds = time.perf_counter() - t
+    return r, fw.qso_operator_dict(r["operator"]), seconds
+
+
+def obp_kicked_ising(n: int, timeline: list, model=None) -> tuple[dict, float]:
+    """The Heisenberg operator of Z_{n//2} by qiskit-addon-obp's
+    backpropagate, one slice per layer, with Pauli–Lindblad layers as
+    PauliLindbladErrorInstruction. obp splits every gate with
+    SparsePauliOp.from_operator, which drops components below
+    max(SparsePauliOp.atol, rtol) = 10⁻⁵ whatever the operator budget, so
+    both are lowered to 10⁻¹⁶ for the call; the budget trims |c| ≤ 10⁻¹⁵
+    after every gate (with no trimming, rounding residues of 10⁻¹⁷ are
+    never removed and the 5-step operator grows towards 6·10⁷ strings;
+    trimming at 10⁻¹⁴ loses 14 of the 134 744 strings at θ_h = 0.3 and 5
+    steps and moves others by up to 1.3·10⁻¹³ against a long-double
+    propagation, which QSO matches to 1.6·10⁻¹⁶)."""
+    import warnings
+
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import PauliList, SparsePauliOp
+
+    with warnings.catch_warnings():
+        # obp 0.3 imports PauliLindbladError from its pre-0.48 location.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        from qiskit_addon_obp import backpropagate
+        from qiskit_addon_obp.utils.noise import PauliLindbladErrorInstruction
+        from qiskit_addon_obp.utils.simplify import OperatorBudget
+        from qiskit_ibm_runtime.results import PauliLindbladError
+
+    slices = []
+    for item in timeline:
+        if item[0] == "gates":
+            slices.append(fw.qiskit_circuit(n, item[1], save=False))
+            continue
+        _, k, G = item
+        qc = QuantumCircuit(n)
+        for qs, labels, rates in model[k]:
+            qc.append(PauliLindbladErrorInstruction(PauliLindbladError(PauliList(labels), G * rates)), list(qs))
+        slices.append(qc)
+    old = SparsePauliOp.atol, SparsePauliOp.rtol
+    SparsePauliOp.atol = SparsePauliOp.rtol = 1e-16
+    try:
+        obs = SparsePauliOp.from_sparse_list([("Z", [n // 2], 1.0)], n)
+        t = time.perf_counter()
+        out, rest, _ = backpropagate(obs, slices, operator_budget=OperatorBudget(atol=1e-15))
+        seconds = time.perf_counter() - t
+    finally:
+        SparsePauliOp.atol, SparsePauliOp.rtol = old
+    assert len(rest) == 0, "qiskit-addon-obp left slices unabsorbed"
+    return fw.qiskit_operator_dict(out), seconds
+
+
+def aer_kicked_ising(n: int, timeline: list, model=None) -> tuple[float, int, float]:
+    """⟨Z_{n//2}⟩ by Qiskit Aer on the light cone (fw.reduce_to_light_cone;
+    Pauli–Lindblad generators restricted to it, exact because their parts
+    outside commute with every string inside): a state vector without
+    noise, else a density matrix with qiskit_aer.noise.PauliLindbladError
+    (which refuses negative rates). Returns the value, the qubits of the
+    cone and the seconds of the run."""
+    from qiskit import QuantumCircuit, transpile
+    from qiskit.quantum_info import Pauli
+    from qiskit_aer import AerSimulator
+    from qiskit_aer.noise import PauliLindbladError
+
+    gates = [op for item in timeline if item[0] == "gates" for op in item[1]]
+    kept, support = fw.reduce_to_light_cone(gates, n // 2)
+    kept = set(kept)
+    idx = {q: i for i, q in enumerate(support)}
+    qc = QuantumCircuit(len(support))
+    g = 0
+    noisy = False
+    for item in timeline:
+        if item[0] == "gates":
+            for name, qs, ps in item[1]:
+                if g in kept:
+                    getattr(qc, name)(*ps, *[idx[q] for q in qs])
+                g += 1
+            continue
+        _, k, G = item
+        noisy = True
+        for qs, labels, rates in model[k]:
+            inside = [p for p, q in enumerate(qs) if q in idx]
+            if not inside:
+                continue
+            gens = [Pauli("".join(lab[len(qs) - 1 - p] for p in reversed(inside))) for lab in labels]
+            qc.append(PauliLindbladError(gens, G * rates), [idx[qs[p]] for p in inside])
+    qc.save_expectation_value(Pauli("Z"), [idx[n // 2]])
+    sim = AerSimulator(method="density_matrix" if noisy else "statevector")
+    tqc = transpile(qc, sim, optimization_level=0)
+    t = time.perf_counter()
+    r = sim.run(tqc).result()
+    seconds = time.perf_counter() - t
+    return float(np.real(r.data()["expectation_value"])), len(support), seconds
+
+
+def stim_kicked_ising(n: int, colours: list, steps: int, theta_h: float):
+    """The kicked Ising circuit at θ_h = 0 or π/2 as a Stim circuit
+    (RX(π/2) = SQRT_X and RZZ(−π/2) = SQRT_ZZ_DAG up to global phases)."""
+    import stim
+
+    c = stim.Circuit()
+    for _ in range(steps):
+        if theta_h != 0.0:
+            assert theta_h == np.pi / 2
+            c.append("SQRT_X", list(range(n)))
+        for edges in colours:
+            c.append("SQRT_ZZ_DAG", [q for e in edges for q in e])
+    return c
+
+
+def zero_state_value(d: dict) -> float:
+    """⟨0…0| O |0…0⟩ of {label: coefficient}: the strings of I and Z."""
+    return sum(c for k, c in d.items() if not any(t[0] in "XY" for t in k.split()))
+
+
+def propagation_clifford_vs_stim(quick: bool) -> dict:
+    """Seeded Clifford brickwork circuits on 10³ and 10⁴ qubits: single Z
+    and random dense Pauli strings through QSO and Stim's
+    PauliString.before (C†PC), string and sign."""
+    import stim
+
+    import metatron_qso as q
+
+    rng = np.random.default_rng(1640)
+    one = ["H", "S", "S_DAG", "SQRT_X", "SQRT_X_DAG", "X", "Y", "Z"]
+    two = ["CX", "CZ", "CY", "SWAP", "ISWAP"]
+    out = {}
+    for n, layers in ((1000, 20), (10_000, 10)):
+        circuit = stim.Circuit()
+        ops = []
+        for layer in range(layers):
+            kinds = rng.integers(len(one), size=n)
+            for k, g in enumerate(one):
+                qs = np.flatnonzero(kinds == k).tolist()
+                if qs:
+                    circuit.append(g, qs)
+                    ops += [(g, (qb,)) for qb in qs]
+            pairs = {}
+            for a in range(layer % 2, n - 1, 2):
+                g = two[rng.integers(len(two))]
+                qs = (a, a + 1) if rng.random() < 0.5 else (a + 1, a)
+                pairs.setdefault(g, []).extend(qs)
+                ops.append((g, qs))
+            for g, targets in pairs.items():
+                circuit.append(g, targets)
+        program = q.Program.from_qasm(fw.qasm2(n, [(fw.STIM_TO_QASM[g], qs, ()) for g, qs in ops], fw.QASM_ISWAP))
+        worst, unmatched, strings, seconds = 0.0, 0, 0, 0.0
+        for k in range(10 if quick else 50):
+            if k % 5 == 0:
+                p = stim.PauliString(n)
+                p[int(rng.integers(n))] = "Z"
+            else:
+                # stim.PauliString.random draws from Stim's unseeded generator.
+                p = stim.PauliString("".join(rng.choice(list("_XYZ"), n)))
+            observable = fw.pauli_label((i, ch) for i, ch in enumerate(str(p)[1:]) if ch != "_")
+            t = time.perf_counter()
+            r = q.propagate(program, observable, n_qubits=n, return_operator=True)
+            seconds += time.perf_counter() - t
+            c = fw.compare_operators(fw.qso_operator_dict(r["operator"]), fw.stim_operator_dict(p.before(circuit)), 0.0)
+            worst = max(worst, c["max_coefficient_difference"])
+            unmatched += c["only_qso"] + c["only_reference"]
+            strings += 1
+        out[f"n={n}"] = {
+            "gates": len(ops),
+            "strings": strings,
+            "max_coefficient_difference": worst,
+            "unmatched_strings": unmatched,
+            "seconds_qso": seconds,
+        }
+    return out
+
+
+def pauli_propagation_vs_references(quick: bool) -> dict:
+    """Heisenberg propagation (1.64) of ⟨Z_57⟩ on the 115-qubit kicked Ising
+    circuits of Kim et al. on heavy_hex(7) (qubit 57 = n // 2, whose light
+    cones have 1, 3, 5, 9, 13, 20 and 26 qubits after 1–7 steps), without
+    truncation unless stated: Clifford circuits on 10³ and 10⁴ qubits and
+    the Clifford points θ_h = 0 and π/2 against Stim (strings and signs);
+    θ_h ∈ {0.3, π/4, 1} against Qiskit Aer's state vector of the light
+    cone; the Heisenberg operator string for string against
+    qiskit-addon-obp 0.3; truncated runs at 6 and 7 steps against Aer
+    within the reported bound (not with --quick); and scaled sparse
+    Pauli–Lindblad noise against obp and Aer's density matrix."""
+    import stim
+
+    started = time.perf_counter()
+    out = {"clifford_vs_stim": propagation_clifford_vs_stim(quick)}
+    n, colours = fw.heavy_hex_lattice(7)
+
+    # Clifford points against Stim on all 115 qubits.
+    points = {}
+    for theta, expect in ((0.0, 1.0), (np.pi / 2, 0.0)):
+        rows = []
+        for steps in range(1, 11 if quick else 21):
+            r, d, seconds = qso_kicked_ising(n, kim_timeline(n, colours, steps, theta))
+            p = stim_kicked_ising(n, colours, steps, theta)
+            ref = fw.stim_operator_dict(stim.PauliString("_" * (n // 2) + "Z" + "_" * (n - n // 2 - 1)).before(p))
+            rows.append({
+                "steps": steps,
+                "value": r["value"],
+                "value_difference": abs(r["value"] - expect),
+                "strings": r["terms"],
+                "weight": max((len(k.split()) for k in d), default=0),
+                "truncation_bound": r["truncation_bound"],
+                "seconds_qso": seconds,
+                **fw.compare_operators(d, ref, 0.0),
+            })
+        points[f"theta_h={theta:.6f}"] = rows
+    out["kicked_ising_clifford_points"] = points
+
+    # Light cones against Aer's state vector; operators against obp.
+    light, aer_value = [], {}
+    for theta in (0.3, np.pi / 4, 1.0):
+        for steps in range(1, 5 if quick else 6):
+            timeline = kim_timeline(n, colours, steps, theta)
+            ref, cone, aer_seconds = aer_kicked_ising(n, timeline)
+            r, _, seconds = qso_kicked_ising(n, timeline)
+            aer_value[(theta, steps)] = ref
+            light.append({
+                "theta_h": theta, "steps": steps, "light_cone": cone, "strings": r["terms"],
+                "peak_strings": r["peak_terms"], "aer": ref, "qso": r["value"],
+                "difference": abs(r["value"] - ref), "truncation_bound": r["truncation_bound"],
+                "seconds_qso": seconds, "seconds_aer": aer_seconds,
+            })
+    out["kicked_ising_vs_aer_light_cone"] = light
+    strings = []
+    for theta in (0.3, 1.0):
+        for steps in (3, 4) if quick else (3, 4, 5):
+            timeline = kim_timeline(n, colours, steps, theta)
+            ref, obp_seconds = obp_kicked_ising(n, timeline)
+            r, d, seconds = qso_kicked_ising(n, timeline)
+            row = {"theta_h": theta, "steps": steps}
+            row.update(fw.compare_operators(d, ref, TOLERANCES["propagation_coefficient"]))
+            row.update({"value_difference": abs(r["value"] - zero_state_value(ref)),
+                        "seconds_qso": seconds, "seconds_obp": obp_seconds})
+            strings.append(row)
+    out["kicked_ising_vs_obp"] = strings
+
+    # Truncated runs beyond the exact reach of obp: error within the bound.
+    truncated = []
+    if not quick:
+        theta = 0.3
+        for steps in (6, 7):
+            timeline = kim_timeline(n, colours, steps, theta)
+            ref, cone, aer_seconds = aer_kicked_ising(n, timeline)
+            for tau in (1e-3, 1e-4):
+                r, _, seconds = qso_kicked_ising(n, timeline, min_coefficient=tau)
+                truncated.append({
+                    "theta_h": theta, "steps": steps, "light_cone": cone, "min_coefficient": tau,
+                    "aer": ref, "qso": r["value"], "error": abs(r["value"] - ref),
+                    "truncation_bound": r["truncation_bound"], "strings": r["terms"],
+                    "peak_strings": r["peak_terms"], "dropped_strings": r["dropped_terms"],
+                    "seconds_qso": seconds, "seconds_aer": aer_seconds,
+                })
+    out["kicked_ising_truncated"] = truncated
+
+    # Scaled sparse Pauli–Lindblad noise after every RZZ layer.
+    noisy = []
+    cases = [(1.0, 3)] + ([] if quick else [(np.pi / 4, 4)])
+    for kind in ("uniform", "seeded"):
+        model = kim_noise_model(n, colours, kind)
+        for theta, steps in cases:
+            noiseless = aer_value[(theta, steps)]
+            for scales in PROPAGATION_SCALES:
+                timeline = kim_timeline(n, colours, steps, theta, scales)
+                r, d, seconds = qso_kicked_ising(n, timeline, model)
+                ref, obp_seconds = obp_kicked_ising(n, timeline, model)
+                row = {"model": kind, "theta_h": theta, "steps": steps, "scales": list(scales),
+                       "qso": r["value"], "obp": zero_state_value(ref),
+                       "obp_difference": abs(r["value"] - zero_state_value(ref))}
+                row.update(fw.compare_operators(d, ref, TOLERANCES["propagation_coefficient"]))
+                if min(scales) >= 0:
+                    aer, _, aer_seconds = aer_kicked_ising(n, timeline, model)
+                    row.update({"aer": aer, "aer_difference": abs(r["value"] - aer), "seconds_aer": aer_seconds})
+                if sum(scales) == 0.0:
+                    # Noise amplified and inverted (or scaled by 0) is no noise.
+                    row["noiseless_difference"] = abs(r["value"] - noiseless)
+                row.update({"truncation_bound": r["truncation_bound"], "seconds_qso": seconds, "seconds_obp": obp_seconds})
+                noisy.append(row)
+    out["kicked_ising_noisy"] = noisy
+    out["seconds"] = time.perf_counter() - started
+    return out
+
+
+def pauli_propagation_failures(p: dict) -> list[str]:
+    """The deviations of pauli_propagation_vs_references beyond
+    TOLERANCES."""
+    failures = []
+    for k, r in p["clifford_vs_stim"].items():
+        if r["unmatched_strings"] or r["max_coefficient_difference"] != 0.0:
+            failures.append(f"Clifford propagation at {k} differs from Stim's: {r}")
+    for k, rows in p["kicked_ising_clifford_points"].items():
+        for r in rows:
+            if (r["value_difference"] != 0.0 or r["strings"] != 1 or r["only_qso"] or r["only_reference"]
+                    or r["max_coefficient_difference"] != 0.0 or not r["truncation_bound"] <= 1e-13):
+                failures.append(f"kicked Ising at the Clifford point {k} differs from Stim's: {r}")
+    for r in p["kicked_ising_vs_aer_light_cone"]:
+        if not r["difference"] <= TOLERANCES["propagation_value"]:
+            failures.append(f"kicked Ising differs from Qiskit Aer's light cone: {r}")
+    for r in p["kicked_ising_vs_obp"]:
+        if (r["only_qso"] or r["only_reference"] or not r["max_coefficient_difference"] <= TOLERANCES["propagation_coefficient"]
+                or not r["value_difference"] <= TOLERANCES["propagation_value"]):
+            failures.append(f"kicked Ising operator differs from qiskit-addon-obp's: {r}")
+    for r in p["kicked_ising_truncated"]:
+        # The bound excludes rounding, which the reference has too.
+        if not r["error"] <= r["truncation_bound"] + TOLERANCES["propagation_value"]:
+            failures.append(f"truncated kicked Ising exceeds its bound: {r}")
+    for r in p["kicked_ising_noisy"]:
+        worst = max(r["obp_difference"], r.get("aer_difference", 0.0), r.get("noiseless_difference", 0.0))
+        if (not worst <= TOLERANCES["propagation_noisy"] or r["only_qso"] or r["only_reference"]
+                or not r["max_coefficient_difference"] <= TOLERANCES["propagation_coefficient"]):
+            failures.append(f"noisy kicked Ising differs from qiskit-addon-obp or Qiskit Aer: {r}")
+    return failures
+
+
+# ----------------------------------------------------------------------------
+# Radical pairs (1.65): yields, MARY and CIDNP against closed forms,
+# RadicalPy 1.0.9 and QuTiP 5.3.1's mesolve. The references below are an
+# independent NumPy model of the pair (electron 1, electron 2, then the
+# nuclei; each factor in the order m = s, …, −s, as QSO's product basis);
+# angular frequencies in rad/s, times in s.
+
+# CODATA 2018 (RadicalPy's constants.json has older ħ and μ_B, but its
+# electron γ is CODATA 2018's, as QSO's).
+RP_HBAR = 1.054_571_817e-34
+RP_MU_B = 9.274_010_0783e-24
+RP_G_E = 2.002_319_304_362_56
+RP_GAMMA_E = 1.760_859_630_23e11  # |γ_e|
+# RadicalPy's nuclear γ: ¹H CODATA's 2.675 221 874 4·10⁸ (QSO: IUPAC's
+# 2.675 221 28·10⁸, 2.2·10⁻⁷ relative), ¹⁴N the same as QSO's.
+RP_GAMMA = {"1H": 2.675_221_874_4e8, "14N": 1.933_779_2e7}
+RP_MULT = {"1H": 2, "14N": 3}
+# The ¹H shift (ppm) with which QSO's γ_H(1 + δ·10⁻⁶) is RadicalPy's.
+RP_PROTON_SHIFT = 0.222_187_227_727_488_33
+
+
+def rp_spin_ops(mult: int):
+    s = (mult - 1) / 2
+    m = s - np.arange(mult)
+    ip = np.zeros((mult, mult), complex)
+    for k in range(1, mult):
+        ip[k - 1, k] = np.sqrt(s * (s + 1) - m[k] * (m[k] + 1))
+    im = ip.conj().T
+    return (ip + im) / 2, (ip - im) / 2j, np.diag(m).astype(complex)
+
+
+class RpPair:
+    """Two electrons and nuclei [(radical 0 or 1, "1H" or "14N", a in rad/s)]."""
+
+    def __init__(self, nuclei):
+        self.nuclei = list(nuclei)
+        self.mults = [2, 2] + [RP_MULT[iso] for _, iso, _ in self.nuclei]
+        self.dim = int(np.prod(self.mults))
+        self.nd = self.dim // 4
+
+    def op(self, idx: int, axis: str):
+        o = dict(zip("xyz", rp_spin_ops(self.mults[idx])))[axis]
+        before, after = int(np.prod(self.mults[:idx])), int(np.prod(self.mults[idx + 1:]))
+        return np.kron(np.kron(np.eye(before), o), np.eye(after))
+
+    def dot(self, i: int, j: int):
+        return sum(self.op(i, a) @ self.op(j, a) for a in "xyz")
+
+    def hamiltonian(self, w1=0.0, w2=0.0, B=0.0, J=0.0):
+        """w1 S1z + w2 S2z + Σ a S·I − Σ γ_n B I_z + J(2 S1·S2 + ½),
+        laboratory frame; RadicalPy's exchange −J_mT|γ_e|(2 S1·S2 + ½) is
+        J = −J_mT|γ_e| here."""
+        H = w1 * self.op(0, "z") + w2 * self.op(1, "z")
+        for j, (r, iso, a) in enumerate(self.nuclei):
+            H = H + a * self.dot(r, 2 + j) - RP_GAMMA[iso] * B * self.op(2 + j, "z")
+        if J:
+            H = H + J * (2 * self.dot(0, 1) + 0.5 * np.eye(self.dim))
+        return H
+
+    def projectors(self):
+        one = np.eye(self.dim)
+        ps = 0.25 * one - self.dot(0, 1)
+        s1z, s2z = self.op(0, "z"), self.op(1, "z")
+        return {"S": ps, "T": one - ps, "T+": (0.5 * one + s1z) @ (0.5 * one + s2z),
+                "T-": (0.5 * one - s1z) @ (0.5 * one - s2z)}
+
+    def initial(self, which: str):
+        P = self.projectors()
+        Q = P["T+"] + P["T-"] if which == "T+-" else P[which]
+        return Q / np.trace(Q).real
+
+    def nuclear_iz(self, j: int):
+        """I_z of nucleus j on the nuclear space alone."""
+        mults = self.mults[2:]
+        before, after = int(np.prod(mults[:j])), int(np.prod(mults[j + 1:]))
+        return np.kron(np.kron(np.eye(before), rp_spin_ops(mults[j])[2]), np.eye(after))
+
+    def electron_relaxation(self, t1, t2, w, temperature):
+        """QSO's T₁/T₂ of each electron as Lindblad jumps: √k↓ S₋, √k↑ S₊
+        with k↑ + k↓ = 1/T₁ and k↑/k↓ = exp(−ħw/k_B T) (w the electron's
+        Larmor frequency), and √(2γ_φ) S_z with γ_φ = 1/T₂ − 1/(2T₁);
+        temperature None: infinite."""
+        ops = []
+        for e in (0, 1):
+            sx, sy, sz = (self.op(e, a) for a in "xyz")
+            ratio = 1.0 if temperature is None else np.exp(-RP_HBAR * w[e] / (1.380_649e-23 * temperature))
+            kdn = (1 / t1) / (1 + ratio)
+            ops += [np.sqrt(kdn) * (sx - 1j * sy), np.sqrt(1 / t1 - kdn) * (sx + 1j * sy),
+                    np.sqrt(2 * (1 / t2 - 1 / (2 * t1))) * sz]
+        return ops
+
+    def liouvillian(self, H, kS, kT, kE, jmh=False, lindblad=()):
+        """Haberkorn's (or Jones–Maeda–Hore's) generator, column stacking."""
+        P = self.projectors()
+        one = np.eye(self.dim)
+        heff = H - 0.5j * (kS * P["S"] + kT * P["T"] + kE * one)
+        L = -1j * (np.kron(one, heff) - np.kron(heff.conj(), one))
+        if jmh:
+            L -= 0.5 * (kS + kT) * (np.kron(P["T"].T, P["S"]) + np.kron(P["S"].T, P["T"]))
+        for c in lindblad:
+            cdc = c.conj().T @ c
+            L += np.kron(c.conj(), c) - 0.5 * (np.kron(one, cdc) + np.kron(cdc.T, one))
+        return L
+
+
+def rp_exponential_yield(H, rho0, P, k, dt=None, steps=None, rule="trapezoid"):
+    """k ∫ e^{−kt} Tr(P ρ(t)) dt with ρ unitary (the exponential model),
+    exactly by eigendecomposition; with dt and steps instead RadicalPy's
+    quadrature k·dt·Σ c_n e^{−k t_n} Tr(P ρ(t_n)), t_n = n·dt, summed exactly
+    (trapezoid weights, or all 1 for experiments.mary's sum)."""
+    e, V = np.linalg.eigh(H)
+    r, p = V.conj().T @ rho0 @ V, V.conj().T @ P @ V
+    w = e[:, None] - e[None, :]
+    if dt is None:
+        return float(np.real(np.sum(p.T * r * (k / (k + 1j * w)))))
+    z = np.exp((-k - 1j * w) * dt)
+    geo = np.where(np.abs(1 - z) > 0, (1 - z**steps) / (1 - z), steps)
+    if rule == "trapezoid":
+        geo = geo - 0.5 - 0.5 * z ** (steps - 1)
+    return float(np.real(np.sum(p.T * r * geo)) * k * dt)
+
+
+def qso_radical_pair(nuclei, w1, w2, B, J, kS, kT, kE, birth, jmh=False, t1=None, t2=None,
+                     temperature=None, secular=False) -> dict:
+    """The pair of RpPair's conventions through QSO's bindings: yields
+    {'S', 'T', 'E'}, each product's ⟨I_z⟩ per nucleus and pair born, and the
+    Hamiltonian (rad/s). secular: the rotating frame at 1 T (hyperfine
+    a S_z I_z, electron offsets w1, w2); otherwise the laboratory frame at
+    B (T). J in rad/s in J(2S₁·S₂ + ½) (RadicalPy's −J_mT|γ_e|(2S₁·S₂ + ½)
+    with J = −J_mT|γ_e|), of which QSO keeps 2J S₁·S₂; temperature None:
+    10¹² K (infinite for the relaxation's bias)."""
+    import metatron_qso as q
+    from metatron_qso.spin import gyromagnetic_ratio
+
+    ge = abs(gyromagnetic_ratio("e"))
+    temp = 1e12 if temperature is None else temperature
+    if secular:
+        system = q.SpinSystem(1.0, temp, "rotating")
+        shifts = [w / ge * 1e6 for w in (w1, w2)]
+    else:
+        system = q.SpinSystem(B, temp, "laboratory")
+        if B > 0:
+            shifts = [(w / (ge * B) - 1) * 1e6 for w in (w1, w2)]
+        else:
+            assert w1 == 0 and w2 == 0, "no electron Zeeman term at zero field"
+            shifts = [0.0, 0.0]
+    electrons = [system.add_spin("e", s) for s in shifts]
+    for r, iso, a in nuclei:
+        assert iso in RP_MULT, iso
+        n = system.add_spin(iso, RP_PROTON_SHIFT if iso == "1H" and not secular else 0.0)
+        system.couple(electrons[r], n, a / (2 * math.pi))
+    if J:
+        system.couple(electrons[0], electrons[1], J / math.pi)
+    if t1 is not None:
+        for e in electrons:
+            system.set_relaxation(e, t1, t2)
+    pair = q.spin.RadicalPair(system, kS, kT, kE, "jones-maeda-hore" if jmh else "haberkorn")
+    if birth == "T+-":
+        sol = pair.solve(rho0=0.5 * (pair.birth_state("t+") + pair.birth_state("t-")))
+    else:
+        sol = pair.solve(birth={"S": "singlet", "T": "triplet"}[birth])
+    y = sol.yields
+    cidnp = np.asarray(y["cidnp"], dtype=float).reshape(len(nuclei), 3)
+    return {
+        "yields": {"S": float(y["singlet"]), "T": float(y["triplet"]), "E": float(y["escape"])},
+        "Iz": {c: [float(v) for v in cidnp[:, i]] for i, c in enumerate("STE")},
+        "H": np.asarray(system.hamiltonian()),
+        "backward_error": float(y["backward_error"]),
+        "iterations": int(y["iterations"]),
+    }
+
+
+def radical_pairs_vs_references(quick: bool) -> dict:
+    """Radical-pair yields, MARY and CIDNP (1.65) against closed forms,
+    RadicalPy 1.0.9 and QuTiP 5.3.1's mesolve.
+
+    * Closed forms of the exponential model, Haberkorn's equation with
+      k_S = k_T = k and no escape: one ¹H or ¹⁴N at zero field, and Δg at
+      high field (rotating frame).
+    * RadicalPy: its Hamiltonians (Basis.ZEEMAN, the same order: electrons,
+      then nuclei) against QSO's, with exchange too; its HilbertSimulation
+      yields on two grids, Richardson-extrapolated (its trapezoid errs by (k·dt)²/12 for a
+      singlet birth); experiments.mary (coarse grid: it stores every density
+      matrix) against the exact sum of its own quadrature, and QSO against
+      the exact yield of RadicalPy's own Hamiltonian; LiouvilleSimulation
+      with Haberkorn, HaberkornFree and JonesHore by an exact solve of
+      RadicalPy's own generator (it runs backwards in time, +i[H, ·], which
+      leaves these yields unchanged as H and the projectors are real); and
+      experiments.cidnp model 'a', whose polarisation at its rate ks is
+      P_α − P_β = 2⟨I_z⟩ of the escape (triplet) product of the exponential
+      model at ks/2 (hyperfines converted with its 2π·2.8·10¹⁰ rad s⁻¹ T⁻¹,
+      Δg with its μ_B/ħ).
+    * QuTiP: mesolve on a Lindblad model with product shelves, which is
+      Haberkorn's (or Jones–Maeda–Hore's) equation on the pair, with
+      electron T₁/T₂, in microseconds and CSR.
+    """
+    import qutip as qt
+    from radicalpy import experiments as ex
+    from radicalpy.data import Molecule
+    from radicalpy.kinetics import Exponential, Haberkorn, HaberkornFree, JonesHore
+    from radicalpy.shared import constants as C
+    from radicalpy.simulation import Basis, HilbertSimulation, LiouvilleSimulation, State
+
+    started = time.perf_counter()
+    ge = abs(Molecule().radical.gamma_mT)  # |γ_e| in rad s⁻¹ mT⁻¹
+    rec: dict = {}
+    qso_seconds = 0.0
+
+    def worst(key, v):
+        rec[key] = max(rec.get(key, 0.0), float(v))
+
+    def qso(*args, **kw):
+        nonlocal qso_seconds
+        t0 = time.perf_counter()
+        out = qso_radical_pair(*args, **kw)
+        qso_seconds += time.perf_counter() - t0
+        return out
+
+    # Closed forms.
+    for a_mt in (0.5, 1.7):
+        a = a_mt * ge
+        for kf in (0.5, 0.2, 3.0):
+            k = kf * a
+            for iso, r, exact in (("1H", 0, 5 / 8 + 3 / 8 * k * k / (k * k + a * a)),
+                                  ("14N", 1, 5 / 9 + 4 / 9 * k * k / (k * k + 9 * a * a / 4))):
+                worst("closed_form", abs(qso([(r, iso, a)], 0, 0, 0, 0, k, k, 0, "S")["yields"]["S"] - exact))
+    for dg, B, k in ((1e-3, 1.0, 1e8), (3e-3, 9.4, 1e9), (2e-4, 0.3, 1e7)):
+        dw = dg * RP_MU_B * B / RP_HBAR
+        y = qso([], dw, 0, 0, 0, k, k, 0, "S", secular=True)["yields"]
+        worst("closed_form", abs(y["S"] - (0.5 + 0.5 * k * k / (k * k + dw * dw))))
+
+    # HilbertSimulation at zero field, a = 1 mT, k = a/2: 0.7 (¹H), 0.6 (¹⁴N).
+    zero = {}
+    for iso, exact in (("1H", 0.7), ("14N", 0.6)):
+        sim = HilbertSimulation([Molecule.fromisotopes([iso], [1.0]), Molecule("Z")], basis=Basis.ZEEMAN)
+        H = sim.total_hamiltonian(B0=0, J=0, D=0)
+        k = ge / 2
+        q = qso([(0, iso, ge)], 0, 0, 0, 0, k, k, 0, "S")
+        worst("hamiltonian", np.max(np.abs(q["H"] - H)) / np.max(np.abs(H)))
+        vals = []
+        for per in (2000, 10000):
+            dt, n = 1 / (k * per), 40 * per
+            t = np.arange(n) * dt
+            pp = sim.product_probability(State.SINGLET, sim.time_evolution(State.SINGLET, t, H))
+            sim.apply_hilbert_kinetics(t, pp, [Exponential(k)])
+            vals.append(float(sim.product_yield(pp, t, k)[1]))
+            del pp
+        rich = (25 * vals[1] - vals[0]) / 24
+        zero[iso] = {"radicalpy_dt_1_over_10000k": vals[1], "richardson": rich, "qso": q["yields"]["S"], "exact": exact}
+        worst("radicalpy_yield", abs(rich - q["yields"]["S"]))
+        worst("closed_form", abs(q["yields"]["S"] - exact))
+
+    # The exchange of the conventions table: RadicalPy's
+    # exchange_hamiltonian(J) = −J|γ_e|(2S₁·S₂ + ½) (J in mT) is
+    # SpinSystem.exchange_coupling(e1, e2, J) and the constant −J|γ_e|/2.
+    import metatron_qso as mq
+
+    sim = HilbertSimulation([Molecule.fromisotopes(["1H"], [0.7]), Molecule("Z")], basis=Basis.ZEEMAN)
+    for j_mt in (0.3, -1.1):
+        HJ = sim.total_hamiltonian(B0=0, J=j_mt, D=0)
+        system = mq.SpinSystem(0.0, frame="laboratory")
+        e1, e2 = system.add_electron(), system.add_electron()
+        system.hyperfine(e1, system.add_spin("1H"), 0.7)
+        system.exchange_coupling(e1, e2, j_mt)
+        Hq = np.asarray(system.hamiltonian()) - 0.5 * j_mt * ge * np.eye(len(HJ))
+        worst("hamiltonian", np.max(np.abs(Hq - HJ)) / np.max(np.abs(HJ)))
+
+    # experiments.mary, flavin anion and tryptophan cation, up to six nuclei.
+    fl, tr = (["N5", "H24"], ["Hbeta1", "H1"]) if quick else (["N5", "H24", "H25"], ["Hbeta1", "H1", "H4"])
+    mols = [Molecule.fromdb("flavin_anion", fl), Molecule.fromdb("tryptophan_cation", tr)]
+    nuc = [(r, n.name, n.hfc.isotropic * ge) for r, m in enumerate(mols) for n in m.nuclei]
+    sim = HilbertSimulation(mols, basis=Basis.ZEEMAN)
+    k = 2e7
+    fields = np.array([0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 20.0])
+    dt, n = 2.5e-10, 100
+    t = np.arange(n) * dt
+    res = ex.mary(sim, State.SINGLET, State.SINGLET, t, fields, D=0, J=0, kinetics=[Exponential(k)])
+    P = sim.projection_operator(State.SINGLET)
+    rho0 = P / np.trace(P)
+    mary = []
+    for i, b in enumerate(fields):
+        H = sim.total_hamiltonian(B0=b, J=0, D=0)
+        q = qso(nuc, ge * b, ge * b, b * 1e-3, 0, k, k, 0, "S")
+        worst("hamiltonian", np.max(np.abs(q["H"] - H)) / np.max(np.abs(H)))
+        exact = rp_exponential_yield(H, rho0, P, k)
+        trap = rp_exponential_yield(H, rho0, P, k, dt, n)
+        rect = rp_exponential_yield(H, rho0, P, k, dt, n, rule="rectangle")
+        rp_rect = float(np.sum(res["time_evolutions"][i]) * dt * k)
+        worst("radicalpy_quadrature", abs(float(res["product_yield_sums"][i]) - trap))
+        worst("radicalpy_quadrature", abs(rp_rect - rect))
+        worst("radicalpy_yield", abs(q["yields"]["S"] - exact))
+        mary.append({"field_mT": float(b), "qso": q["yields"]["S"], "radicalpy_hamiltonian_exact": exact,
+                     "radicalpy_rectangle": rp_rect, "backward_error": q["backward_error"]})
+    del res
+
+    # LiouvilleSimulation: Haberkorn S/T with escape, and Jones–Hore (three nuclei).
+    mols = [Molecule.fromdb("flavin_anion", ["N5"]), Molecule.fromdb("tryptophan_cation", ["Hbeta1", "H1"])]
+    nuc = [(r, n.name, n.hfc.isotropic * ge) for r, m in enumerate(mols) for n in m.nuclei]
+    kS, kT, kE, b = 2e7, 5e6, 1e6, 1.0
+    liou = {}
+    for name, kin, jmh in (
+        ("haberkorn", [Haberkorn(kS, State.SINGLET), Haberkorn(kT, State.TRIPLET), HaberkornFree(kE)], False),
+        ("jones_hore", [JonesHore(kS, kT), HaberkornFree(kE)], True),
+    ):
+        sim = LiouvilleSimulation(mols, basis=Basis.ZEEMAN)
+        L = sim.total_hamiltonian(B0=b, J=0, D=0)
+        sim.apply_liouville_hamiltonian_modifiers(L, kin)
+        v0 = sim.initial_density_matrix(State.SINGLET, None)
+        x = np.linalg.solve(L, -v0)[:, 0]  # X, row-stacked
+        ref = {"S": float(kS * (sim.liouville_projection_operator(State.SINGLET)[:, 0] @ x).real),
+               "T": float(kT * (sim.liouville_projection_operator(State.TRIPLET)[:, 0] @ x).real)}
+        q = qso(nuc, ge * b, ge * b, b * 1e-3, 0, kS, kT, kE, "S", jmh=jmh)
+        for c in ref:
+            worst("liouville_yield", abs(ref[c] - q["yields"][c]))
+        worst("sum", abs(sum(q["yields"].values()) - 1))
+        liou[name] = {"radicalpy_exact": ref, "qso": q["yields"], "iterations": q["iterations"]}
+
+    # experiments.cidnp, model 'a': three polarised nuclei of five.
+    rp_w = 2 * math.pi * 2.8e10 * 1e-3  # its mT → rad/s
+    donor, acceptor, donor1, acceptor1, dg, ks = [1.2, -0.45], [0.8], [0.5], [0.3], 1.5e-3, 3e8
+    nuc = [(0, "1H", a * rp_w) for a in donor] + [(1, "1H", a * rp_w) for a in acceptor] + [
+        (0, "14N", a * rp_w) for a in donor1] + [(1, "14N", a * rp_w) for a in acceptor1]
+    cidnp = []
+    for B in (0.05, 1.0, 9.4):
+        q = qso(nuc, dg * C.mu_B / C.hbar * B, 0, B, 0, ks / 2, ks / 2, 0, "S", secular=True)
+        for j in range(3):
+            _, p = ex.cidnp(np.array([B]), dg, "a", j + 1, donor, acceptor, donor1, acceptor1, ks=ks)
+            worst("cidnp", abs(float(p[0]) - 2 * q["Iz"]["T"][j]))
+            worst("cidnp", abs(q["Iz"]["S"][j] + q["Iz"]["T"][j]))  # cancellation (rotating frame)
+            cidnp.append({"field_T": B, "nucleus": j + 1, "radicalpy": float(p[0]), "qso_escape_2Iz": 2 * q["Iz"]["T"][j]})
+
+    # QuTiP mesolve: product shelves, electron T₁/T₂, Haberkorn and JMH.
+    def mesolve(nuclei, w1, w2, B, J, kS, kT, kE, birth, jmh, t1, t2, temperature):
+        pair = RpPair(nuclei)
+        nd, us = pair.nd, 1e-6
+        H = pair.hamiltonian(w1=w1, w2=w2, B=B, J=J)
+        relax = pair.electron_relaxation(t1, t2, (w1, w2), temperature) if t1 else []
+
+        def embed(A):
+            M = np.zeros((7 * nd, 7 * nd), complex)
+            M[: 4 * nd, : 4 * nd] = A
+            return M
+
+        singlet = np.array([0, 1, -1, 0]) / np.sqrt(2)
+        triplets = [np.eye(4)[0], np.array([0, 1, 1, 0]) / np.sqrt(2), np.eye(4)[3]]
+
+        def jump(rate, shelf, frm):
+            e = np.zeros((7, 7), complex)
+            e[4 + shelf, :4] = frm
+            return np.sqrt(rate * us) * np.kron(e, np.eye(nd))
+
+        dims = [[7 * nd], [7 * nd]]
+        c = [jump(kS, 0, singlet)] + [jump(kT, 1, x) for x in triplets] + [jump(kE, 2, np.eye(4)[x]) for x in range(4)]
+        c += [embed(R) * np.sqrt(us) for R in relax]
+        if jmh:
+            c.append(embed(np.sqrt((kS + kT) * us) * pair.projectors()["S"]))
+        L = pair.liouvillian(H, kS, kT, kE, jmh=jmh, lindblad=relax)
+        slowest = float(np.min(-np.linalg.eigvals(L).real))
+        r = qt.mesolve(qt.Qobj(embed(H) * us, dims=dims).to("csr"), qt.Qobj(embed(pair.initial(birth)), dims=dims),
+                       [0.0, 32.0 / (slowest * us)], c_ops=[qt.Qobj(x, dims=dims).to("csr") for x in c],
+                       options={"atol": 1e-14, "rtol": 1e-12, "nsteps": 10**8, "method": "adams",
+                                "normalize_output": False, "progress_bar": False})
+        f = r.states[-1].full()
+        out = {}
+        for name, s in (("S", 0), ("T", 1), ("E", 2)):
+            blk = f[(4 + s) * nd:(5 + s) * nd, (4 + s) * nd:(5 + s) * nd]
+            out[name] = (float(np.trace(blk).real),
+                         [float(np.trace(pair.nuclear_iz(j) @ blk).real) for j in range(len(nuclei))])
+        return out
+
+    nuc = [(0, "1H", 1.1e-3 * RP_GAMMA_E), (1, "14N", 0.52e-3 * RP_GAMMA_E)]
+    mes = []
+    runs = [("S", False, 2e-7, 1e-7, None, 1e-3), ("T", True, 2e-7, 1e-7, None, 1e-3)]
+    if not quick:
+        runs += [("S", False, 1e-6, 3e-7, 1.0, 5e-3), ("T+-", False, None, None, None, 1e-3)]
+    for birth, jmh, t1, t2, temp, B in runs:
+        w1 = (RP_G_E + 2e-3) * RP_MU_B * B / RP_HBAR
+        w2 = RP_G_E * RP_MU_B * B / RP_HBAR
+        args = (nuc, w1, w2, B, 0.02e-3 * RP_GAMMA_E, 2e7, 5e6, 2e6, birth)
+        ref = mesolve(*args, jmh, t1, t2, temp)
+        q = qso(*args, jmh=jmh, t1=t1, t2=t2, temperature=temp)
+        for c in ("S", "T", "E"):
+            worst("mesolve", abs(ref[c][0] - q["yields"][c]))
+            for j in range(2):
+                worst("mesolve", abs(ref[c][1][j] - q["Iz"][c][j]))
+        worst("sum", abs(sum(q["yields"].values()) - 1))
+        mes.append({"birth": birth, "jones_maeda_hore": jmh, "T1": t1, "T2": t2, "temperature": temp, "field_T": B,
+                    "mesolve": {c: ref[c][0] for c in ref}, "qso": q["yields"], "iterations": q["iterations"]})
+
+    return {"max_differences": rec, "zero_field": zero, "mary": mary, "liouville": liou, "cidnp": cidnp,
+            "mesolve": mes, "seconds_qso": qso_seconds, "seconds": time.perf_counter() - started}
+
+
+RADICAL_PAIR_KEYS = {
+    "closed_form": "radical_pair_closed_form",
+    "hamiltonian": "radical_pair_hamiltonian",
+    "radicalpy_yield": "radical_pair_radicalpy_yield",
+    "radicalpy_quadrature": "radical_pair_radicalpy_quadrature",
+    "liouville_yield": "radical_pair_liouville_yield",
+    "cidnp": "radical_pair_cidnp",
+    "mesolve": "radical_pair_mesolve",
+    "sum": "radical_pair_sum",
+}
+
+
+def radical_pair_failures(r: dict) -> list[str]:
+    """The deviations of radical_pairs_vs_references beyond TOLERANCES (a
+    missing comparison is a failure)."""
+    failures = []
+    for key, tol in RADICAL_PAIR_KEYS.items():
+        v = r["max_differences"].get(key)
+        if v is None or not v <= TOLERANCES[tol]:
+            failures.append(f"radical pairs: {key} differs by {v} (tolerance {TOLERANCES[tol]:g})")
+    return failures
+
+
 def check(c: dict) -> list[str]:
     """Deviations in the correctness section that exceed TOLERANCES."""
     failures = []
@@ -1548,6 +3728,28 @@ def check(c: dict) -> list[str]:
         failures.append(f"integrals differ from PySCF by {chem['integral_max_difference']:.3g}")
     if not chem["energy_max_difference"] <= TOLERANCES["scf_energy"]:
         failures.append(f"Hartree–Fock or CASCI energies differ from PySCF by {chem['energy_max_difference']:.3g}")
+    if not chem["correlation_max_difference"] <= TOLERANCES["correlation_energy"]:
+        failures.append(f"MP2, CCSD or (T) energies differ from PySCF by {chem['correlation_max_difference']:.3g}")
+    tp = c["transport_vs_qutip"]
+    for ref, label in (("exact", "SymPy's exact rationals and closed forms"), ("liouvillian", "QuTiP's liouvillian")):
+        if not tp[f"max_efficiency_difference_{ref}"] <= TOLERANCES["transport_efficiency"]:
+            failures.append(f"transport efficiencies differ from {label} by {tp[f'max_efficiency_difference_{ref}']:.3g}")
+        if not tp[f"max_relative_arrival_difference_{ref}"] <= TOLERANCES["transport_arrival"]:
+            failures.append(
+                f"mean arrival times differ from {label} by {tp[f'max_relative_arrival_difference_{ref}']:.3g} (relative)"
+            )
+    worst = max(tp["max_efficiency_difference_mesolve"], tp["max_relative_arrival_difference_mesolve"])
+    if not worst <= TOLERANCES["transport_mesolve"]:
+        failures.append(f"transport differs from QuTiP's mesolve by {worst:.3g}")
+    if tp["orbital_reduction_difference_exact"] != 0.0:
+        failures.append("the ten-orbital SymPy reference differs from SymPy on the full Liouvillian")
+    if not tp["best_rate_relative_difference"] <= TOLERANCES["transport_best_rate"]:
+        failures.append(
+            f"the dimer's rate of highest efficiency differs from 39/20 by {tp['best_rate_relative_difference']:.3g} (relative)"
+        )
+    failures += pauli_propagation_failures(c["pauli_propagation"])
+    failures += radical_pair_failures(c["radical_pairs"])
+    failures += herald_failures(c["heralds"])
     return failures
 
 
@@ -1730,9 +3932,39 @@ def main() -> None:
     ap.add_argument("--check", action="store_true",
                     help="exit with status 1 if a correctness deviation exceeds its tolerance")
     ap.add_argument("--no-timing", action="store_true", help="correctness only")
+    ap.add_argument("--transport-only", action="store_true",
+                    help="print only the transport cross-validation as JSON (correctness() runs it so, "
+                    "in a child process pinned to one thread)")
+    ap.add_argument("--radical-pairs-only", action="store_true",
+                    help="run only the radical-pair cross-validation (RadicalPy, QuTiP) and print it as JSON "
+                    "with its failures")
+    ap.add_argument("--heralds-only", action="store_true",
+                    help="run only the heralded-erasure cross-validation (Stim, PyMatching, ldpc) and print it "
+                    "as JSON with its failures")
     ap.add_argument("--qaoa", default="22,24",
                     help="qubit counts of the QAOA p = 10 comparison (comma-separated; empty: none)")
     args = ap.parse_args()
+    if args.transport_only:
+        print(json.dumps(transport_vs_qutip(args.quick)))
+        return
+    if args.radical_pairs_only:
+        r = radical_pairs_vs_references(args.quick)
+        r["failures"] = radical_pair_failures(r)
+        print(json.dumps(r, indent=1))
+        for f in r["failures"]:
+            print(f"::error title=Cross-validation::{f}", file=sys.stderr)
+        if args.check and r["failures"]:
+            sys.exit(1)
+        return
+    if args.heralds_only:
+        r = heralds_vs_references(args.quick)
+        r["failures"] = herald_failures(r)
+        print(json.dumps(r, indent=1))
+        for f in r["failures"]:
+            print(f"::error title=Cross-validation::{f}", file=sys.stderr)
+        if args.check and r["failures"]:
+            sys.exit(1)
+        return
     started = time.time()
     report = {"environment": environment()}
     report["correctness"] = correctness(args.quick)

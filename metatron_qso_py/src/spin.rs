@@ -4,14 +4,15 @@ use metatron_qso::C64;
 use metatron_qso::linalg::CMatrix;
 use metatron_qso::optimize::Options;
 use metatron_qso::spin::{
-    Channel, Control, Drive, Event, Exchange, Frame, Fresh, Isotope, Member, Optimized, Profile,
-    Segment, Spectrum, SpinSystem, Target, axial_csa, inept, inept_cycle, inversion_recovery, m2s,
-    s2m, spin_echo, spin_lock, unitary_bound,
+    Channel, Control, Drive, Event, Exchange, FIELD_TOLERANCE, FREE_ELECTRON_G, Frame, Fresh,
+    Interaction, Isotope, MAX_FIELD_ERROR, Member, ModelFree, Optimized, Participant, Profile,
+    Reaction, Reactions, Route, Segment, Spectrum, SpinSystem, Target, axial_csa, axial_diffusion,
+    inept, inept_cycle, inversion_recovery, m2s, s2m, spin_echo, spin_lock, unitary_bound,
 };
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
 use crate::graph::PyGraph;
 use crate::{
@@ -234,7 +235,99 @@ fn py_axial_csa<'py>(
     )?)
 }
 
-/// Gyromagnetic ratio (rad s⁻¹ T⁻¹) of an isotope.
+/// The rotational diffusion tensor (s⁻¹) of axially symmetric diffusion
+/// with `parallel` about `axis` and `perpendicular` across it.
+#[pyfunction(name = "axial_diffusion")]
+fn py_axial_diffusion<'py>(
+    py: Python<'py>,
+    parallel: f64,
+    perpendicular: f64,
+    axis: [f64; 3],
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let t = axial_diffusion(parallel, perpendicular, axis).raise()?;
+    Ok(PyArray2::from_vec2(
+        py,
+        &t.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+    )?)
+}
+
+/// An interaction that relaxes: `(i, j)` (or `[i, j]`) the dipolar
+/// coupling of spins `i` and `j`, `i` the shielding anisotropy of spin `i`
+/// (indices, not bools).
+fn interaction(x: &Bound<'_, PyAny>) -> PyResult<Interaction> {
+    let index = |v: &Bound<'_, PyAny>| -> PyResult<usize> {
+        if v.is_instance_of::<PyBool>() {
+            return Err(invalid("a spin index, not a bool"));
+        }
+        v.extract::<usize>()
+            .map_err(|_| invalid("a spin index is a non-negative integer"))
+    };
+    if x.is_instance_of::<PyTuple>() || x.is_instance_of::<PyList>() {
+        let items: Vec<Bound<'_, PyAny>> = x.try_iter()?.collect::<PyResult<_>>()?;
+        if items.len() != 2 {
+            return Err(invalid(
+                "a dipolar coupling is a pair of spin indices (i, j)",
+            ));
+        }
+        return Ok(Interaction::Dipolar(index(&items[0])?, index(&items[1])?));
+    }
+    Ok(Interaction::Shielding(index(x)?))
+}
+
+/// Model-free internal motion: `C_I(τ) = S² + (1 − S_f²) e^{−τ/τ_f} +
+/// (S_f² − S²) e^{−τ/τ_s}` with `S² = S_f² S_s²` (Clore et al. 1990);
+/// Lipari and Szabo's form has `S_s² = 1`.
+#[pyclass(name = "ModelFree", module = "metatron_qso", frozen)]
+#[derive(Clone, Copy)]
+pub struct PyModelFree {
+    inner: ModelFree,
+}
+
+#[pymethods]
+impl PyModelFree {
+    /// Lipari and Szabo: order parameter `s2` and internal correlation
+    /// time `tau_e` (s).
+    #[staticmethod]
+    fn lipari_szabo(s2: f64, tau_e: f64) -> PyResult<Self> {
+        Ok(Self {
+            inner: ModelFree::lipari_szabo(s2, tau_e).raise()?,
+        })
+    }
+
+    /// Clore et al.: a fast motion (`s2_fast`, `tau_fast`) and a slow one
+    /// (`s2_slow`, `tau_slow`), times in s.
+    #[staticmethod]
+    fn extended(s2_fast: f64, tau_fast: f64, s2_slow: f64, tau_slow: f64) -> PyResult<Self> {
+        Ok(Self {
+            inner: ModelFree::extended(s2_fast, tau_fast, s2_slow, tau_slow).raise()?,
+        })
+    }
+
+    /// The order parameter `S² = S_f² S_s²`.
+    #[getter]
+    fn order_parameter(&self) -> f64 {
+        self.inner.order_parameter()
+    }
+
+    /// `(s2_fast, tau_fast, s2_slow, tau_slow)`.
+    #[getter]
+    fn parameters(&self) -> (f64, f64, f64, f64) {
+        self.inner.parameters()
+    }
+
+    /// The internal correlation function `C_I(tau)`.
+    fn correlation(&self, tau: f64) -> f64 {
+        self.inner.correlation(tau)
+    }
+
+    fn __repr__(&self) -> String {
+        let (a, b, c, d) = self.inner.parameters();
+        format!("ModelFree(s2_fast={a}, tau_fast={b}, s2_slow={c}, tau_slow={d})")
+    }
+}
+
+/// Gyromagnetic ratio (rad s⁻¹ T⁻¹) of an isotope or of the electron
+/// (`"e"`, negative).
 #[pyfunction]
 fn gyromagnetic_ratio(isotope_name: &str) -> PyResult<f64> {
     Ok(isotope(isotope_name)?.gamma())
@@ -477,13 +570,14 @@ fn options(max_iterations: usize) -> Options {
     }
 }
 
-/// A molecule's nuclear spins: isotopes, shifts (ppm), couplings (Hz),
+/// A molecule's nuclear spins, and the electrons of a radical pair:
+/// isotopes, shifts (ppm; for an electron the g-shift), couplings (Hz),
 /// the field (T), the temperature (K) and the frame (`"rotating"` or
 /// `"laboratory"`). States are density matrices (NumPy, complex).
 #[pyclass(name = "SpinSystem", module = "metatron_qso")]
 #[derive(Clone)]
 pub struct PySpinSystem {
-    inner: SpinSystem,
+    pub(crate) inner: SpinSystem,
 }
 
 impl PySpinSystem {
@@ -528,9 +622,10 @@ impl PySpinSystem {
         Ok(Self { inner })
     }
 
-    /// Add a nucleus (`"1H"`, `"2H"`, `"13C"`, `"15N"`, `"19F"`, `"31P"`)
-    /// with a chemical shift (ppm) and optional `T₁`, `T₂` (s); returns its
-    /// index.
+    /// Add a spin of one of eight kinds (`"1H"`, `"2H"`, `"13C"`, `"15N"`,
+    /// `"19F"`, `"31P"`, `"14N"` or the electron `"e"`) with a chemical
+    /// shift (ppm; for an electron the g-shift `(g/g_e − 1)·10⁶`, see
+    /// `add_electron`) and optional `T₁`, `T₂` (s); returns its index.
     #[pyo3(signature = (isotope, shift = 0.0, t1 = None, t2 = None))]
     fn add_spin(
         &mut self,
@@ -550,6 +645,37 @@ impl PySpinSystem {
     /// Set the coupling `J` (Hz) between spins `i` and `j` (0 removes it).
     fn couple(&mut self, i: usize, j: usize, coupling: f64) -> PyResult<()> {
         self.inner.couple(i, j, coupling).raise()?;
+        Ok(())
+    }
+
+    /// Add an electron of g-factor `g` (its shift `(g/g_e − 1)·10⁶` ppm)
+    /// with optional `T₁`, `T₂` (s); returns its index. Its Zeeman term is
+    /// `+|γ_e|B(g/g_e)S_z` in the laboratory frame and `|γ_e|B(δ − c_e)·10⁻⁶
+    /// S_z` in the rotating frame (carrier `c_e`, default 0 ppm).
+    #[pyo3(signature = (g = FREE_ELECTRON_G, t1 = None, t2 = None))]
+    fn add_electron(&mut self, g: f64, t1: Option<f64>, t2: Option<f64>) -> PyResult<usize> {
+        // On an error the system stays as it was.
+        let mut next = self.inner.clone();
+        let i = next.add_electron(g).raise()?;
+        next.set_relaxation(i, t1, t2).raise()?;
+        self.inner = next;
+        Ok(i)
+    }
+
+    /// Set the isotropic hyperfine coupling `a` (mT) of an electron and a
+    /// nucleus, `|γ_e|·a·10⁻³ S·I` (rad/s): a coupling of `a·28.024 951 424
+    /// MHz`. It is full in the laboratory frame and secular (`a S_z I_z`)
+    /// in the rotating frame.
+    fn hyperfine(&mut self, electron: usize, nucleus: usize, a: f64) -> PyResult<()> {
+        self.inner.hyperfine(electron, nucleus, a).raise()?;
+        Ok(())
+    }
+
+    /// Set the exchange `J` (mT) of two electrons, `−2|γ_e|J·10⁻³ S₁·S₂`
+    /// (rad/s): a coupling of `−2J·28.024 951 424 MHz` (RadicalPy's
+    /// `−J|γ_e|(2S₁·S₂ + ½)` without its constant).
+    fn exchange_coupling(&mut self, e1: usize, e2: usize, j: f64) -> PyResult<()> {
+        self.inner.exchange_coupling(e1, e2, j).raise()?;
         Ok(())
     }
 
@@ -599,8 +725,9 @@ impl PySpinSystem {
     }
 
     /// The same system tumbling isotropically with correlation time
-    /// `tau_c` (s), which turns on Redfield relaxation; `None` turns it
-    /// off.
+    /// `tau_c` (s), which turns on Redfield relaxation and replaces a
+    /// diffusion tensor; `None` removes the correlation time (a diffusion
+    /// tensor, if set, stays).
     fn with_correlation_time(&self, tau_c: Option<f64>) -> PyResult<Self> {
         Ok(Self {
             inner: self.inner.clone().with_correlation_time(tau_c).raise()?,
@@ -610,6 +737,92 @@ impl PySpinSystem {
     #[getter]
     fn correlation_time(&self) -> Option<f64> {
         self.inner.correlation_time()
+    }
+
+    /// The same system with rotational diffusion tensor `tensor` (s⁻¹,
+    /// 3×3, molecular frame; symmetric, positive definite) in place of
+    /// isotropic tumbling, or without it (`None`). `d·1` is isotropic
+    /// tumbling with `tau_c = 1/(6d)`.
+    #[pyo3(signature = (tensor))]
+    fn with_diffusion(&self, tensor: Option<[[f64; 3]; 3]>) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.inner.clone().with_diffusion(tensor).raise()?,
+        })
+    }
+
+    /// The rotational diffusion tensor (s⁻¹), if set.
+    #[getter]
+    fn diffusion<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        match self.inner.diffusion() {
+            Some(t) => Ok(Some(PyArray2::from_vec2(
+                py,
+                &t.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Give `interactions`, a list (`(i, j)` a dipolar coupling, `i` a
+    /// shielding), one shared model-free internal motion; they leave any
+    /// group they were in. `None` lets them move only with the molecule.
+    /// Interactions that do not relax yet (no positions or shielding
+    /// tensor) are kept; declared symmetries must keep the groups.
+    #[pyo3(signature = (interactions, motion))]
+    fn set_internal_motion(
+        &mut self,
+        interactions: &Bound<'_, PyAny>,
+        motion: Option<PyRef<'_, PyModelFree>>,
+    ) -> PyResult<()> {
+        if !interactions.is_instance_of::<PyList>() {
+            return Err(invalid(
+                "interactions are a list, such as [(0, 1), 0] (a tuple (0, 1) alone would be \
+                 ambiguous)",
+            ));
+        }
+        let list: Vec<Interaction> = interactions
+            .try_iter()?
+            .map(|x| interaction(&x?))
+            .collect::<PyResult<_>>()?;
+        self.inner
+            .set_internal_motion(&list, motion.map(|m| m.inner))
+            .raise()?;
+        Ok(())
+    }
+
+    /// The internal motion of an interaction, if it has one.
+    fn internal_motion(&self, interaction: &Bound<'_, PyAny>) -> PyResult<Option<PyModelFree>> {
+        Ok(self
+            .inner
+            .internal_motion(self::interaction(interaction)?)
+            .map(|inner| PyModelFree { inner }))
+    }
+
+    /// The normalised spectral density `J_kl(ω)` (s; `omega` in rad/s) of
+    /// two interactions: `J_kk = τ_c/(1 + ω²τ_c²)` for a rigid molecule
+    /// tumbling isotropically (`J_kl` carries `Â^k : Â^l`), 5/2 times the `(2/5) Σ A_i τ_i/(1 + ω²τ_i²)` of the
+    /// NMR literature.
+    fn spectral_density(
+        &self,
+        k: &Bound<'_, PyAny>,
+        l: &Bound<'_, PyAny>,
+        omega: f64,
+    ) -> PyResult<f64> {
+        self.inner
+            .spectral_density(interaction(k)?, interaction(l)?, omega)
+            .raise()
+    }
+
+    /// The normalised correlation function `C_kl(tau)` of two
+    /// interactions (`C_kk(0) = 1`).
+    fn correlation_function(
+        &self,
+        k: &Bound<'_, PyAny>,
+        l: &Bound<'_, PyAny>,
+        tau: f64,
+    ) -> PyResult<f64> {
+        self.inner
+            .correlation_function(interaction(k)?, interaction(l)?, tau)
+            .raise()
     }
 
     /// Declare permutations of the spins (`p[i]` the image of spin `i`)
@@ -982,6 +1195,19 @@ impl PySpinSystem {
         }))
     }
 
+    /// The stated error of the relaxation interpolated over the field range
+    /// of a field profile (relative to its largest entry) and the number of
+    /// fields it was built from: `(error, nodes)`; a `ValueError` without
+    /// relaxation or when the error would exceed `spin.MAX_FIELD_ERROR`.
+    fn field_relaxation_error(
+        &self,
+        py: Python<'_>,
+        control: PyRef<'_, PyControl>,
+    ) -> PyResult<(f64, usize)> {
+        let (sys, c) = (&self.inner, &control.inner);
+        py.detach(|| sys.field_relaxation_error(c)).raise()
+    }
+
     /// The events that apply controls `u` in `evolve`.
     fn control_events(
         &self,
@@ -1033,15 +1259,303 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(spectrum, m)?)?;
     m.add_function(wrap_pyfunction!(gyromagnetic_ratio, m)?)?;
     m.add_function(wrap_pyfunction!(py_axial_csa, m)?)?;
+    m.add_function(wrap_pyfunction!(py_axial_diffusion, m)?)?;
+    m.add_class::<PyModelFree>()?;
     m.add_function(wrap_pyfunction!(py_m2s, m)?)?;
     m.add_function(wrap_pyfunction!(py_s2m, m)?)?;
     m.add_function(wrap_pyfunction!(py_spin_lock, m)?)?;
     m.add_class::<PyExchange>()?;
+    m.add_class::<PyReactions>()?;
     m.add_class::<PyControl>()?;
     m.add_class::<PyProfile>()?;
     m.add_function(wrap_pyfunction!(rf_pulse, m)?)?;
     m.add_function(wrap_pyfunction!(py_unitary_bound, m)?)?;
+    m.add("FIELD_TOLERANCE", FIELD_TOLERANCE)?;
+    m.add("MAX_FIELD_ERROR", MAX_FIELD_ERROR)?;
+    m.add("FREE_ELECTRON_G", FREE_ELECTRON_G)?;
+    crate::radical_pair::register(m)?;
     Ok(())
+}
+
+/// A route from Python: `(reactant position, product position, [(spin of
+/// the reactant, spin of the product)])`.
+type PyRoute = (usize, usize, Vec<(usize, usize)>);
+
+/// Spin sites whose amounts change by reactions of first and second order
+/// among themselves and species without spins (parahydrogen, a catalyst);
+/// both reactants of a reaction may carry spins into its products (see
+/// `add_reaction`'s `routes`). States are unnormalised: each site's trace
+/// is its amount.
+#[pyclass(name = "Reactions", module = "metatron_qso")]
+#[derive(Clone)]
+pub struct PyReactions {
+    inner: Reactions,
+}
+
+impl PyReactions {
+    /// A participant: a site index (int) or a species name (str).
+    fn participant(&self, x: &Bound<'_, PyAny>) -> PyResult<Participant> {
+        if x.is_instance_of::<PyBool>() {
+            return Err(invalid(
+                "a participant is a site index or a species name, not a bool",
+            ));
+        }
+        if let Ok(i) = x.extract::<usize>() {
+            return Ok(Participant::Site(i));
+        }
+        if let Ok(name) = x.extract::<String>() {
+            return self
+                .inner
+                .species()
+                .iter()
+                .position(|s| s.name == name)
+                .map(Participant::Species)
+                .ok_or_else(|| invalid(format!("no species named {name:?}")));
+        }
+        Err(invalid("a participant is a site index or a species name"))
+    }
+
+    fn states(&self, states: &[ComplexMatrixArg<'_>]) -> PyResult<Vec<CMatrix>> {
+        if states.len() != self.inner.sites().len() {
+            return Err(invalid(format!(
+                "{} states for {} sites",
+                states.len(),
+                self.inner.sites().len()
+            )));
+        }
+        states
+            .iter()
+            .zip(self.inner.sites())
+            .map(|(m, site)| {
+                let (d, data) = square_complex("states", m)?;
+                if d != site.system.dimension() {
+                    return Err(invalid(format!(
+                        "a state of this site is {0}×{0}, got {d}×{d}",
+                        site.system.dimension()
+                    )));
+                }
+                Ok(CMatrix::from_row_slice(d, d, &data))
+            })
+            .collect()
+    }
+}
+
+#[pymethods]
+impl PyReactions {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: Reactions::new(),
+        }
+    }
+
+    /// Add a spin site with its initial amount (≥ 0); returns its index.
+    fn add_site(&mut self, system: PyRef<'_, PySpinSystem>, amount: f64) -> PyResult<usize> {
+        self.inner.add_site(system.inner.clone(), amount).raise()
+    }
+
+    /// Add a species without spins with its initial amount; returns its
+    /// index.
+    fn add_species(&mut self, name: &str, amount: f64) -> PyResult<usize> {
+        if self.inner.species().iter().any(|s| s.name == name) {
+            return Err(invalid(format!("a species named {name:?} exists")));
+        }
+        self.inner.add_species(name, amount).raise()
+    }
+
+    /// Add `reactants → products` (sites by index, species by name) at rate
+    /// `k Π c_reactants` (s⁻¹ for one reactant, per amount and second for
+    /// two). The first product site takes the spin pairs `carried`
+    /// `[(spin of the first reactant site, spin of the product)]`; its other
+    /// spins arrive thermal, or two of them (`parahydrogen=(i, j)`) in the
+    /// singlet with probability `fraction` (default 1). Instead of
+    /// `carried`, `routes=[(reactant position, product position, [(spin,
+    /// spin)])]` carry spins from any reactant site into any product site:
+    /// a product site that takes spins from both reactants forms in the
+    /// product of their reduced states (`A + B → C` in `ρ_A ⊗ ρ_B`), and a
+    /// product of `C → A + B` takes its partial trace of `C`.
+    #[pyo3(signature = (reactants, products, rate, carried = Vec::new(), parahydrogen = None, fraction = None, routes = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_reaction(
+        &mut self,
+        reactants: Vec<Bound<'_, PyAny>>,
+        products: Vec<Bound<'_, PyAny>>,
+        rate: f64,
+        carried: Vec<(usize, usize)>,
+        parahydrogen: Option<(usize, usize)>,
+        fraction: Option<f64>,
+        routes: Option<Vec<PyRoute>>,
+    ) -> PyResult<()> {
+        let fresh = match (parahydrogen, fraction) {
+            (None, None) => Fresh::Thermal,
+            (None, Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "fraction: only with parahydrogen=(i, j)",
+                ));
+            }
+            (Some((i, j)), fraction) => Fresh::Parahydrogen {
+                spins: [i, j],
+                fraction: fraction.unwrap_or(1.0),
+            },
+        };
+        let reactants = reactants
+            .iter()
+            .map(|x| self.participant(x))
+            .collect::<PyResult<Vec<_>>>()?;
+        let products = products
+            .iter()
+            .map(|x| self.participant(x))
+            .collect::<PyResult<Vec<_>>>()?;
+        let reaction = Reaction {
+            reactants,
+            products,
+            rate,
+            carried,
+            fresh,
+        };
+        match routes {
+            None => self.inner.add_reaction(reaction).raise()?,
+            Some(routes) => {
+                let routes = routes
+                    .into_iter()
+                    .map(|(reactant, product, spins)| Route {
+                        reactant,
+                        product,
+                        spins,
+                    })
+                    .collect();
+                self.inner.add_routed_reaction(reaction, routes).raise()?
+            }
+        };
+        Ok(())
+    }
+
+    /// The routes of reaction `reaction` (in the order added):
+    /// `[(reactant position, product position, [(spin, spin)])]`.
+    fn routes(&self, reaction: usize) -> PyResult<Vec<PyRoute>> {
+        if reaction >= self.inner.reactions().len() {
+            return Err(invalid(format!(
+                "reaction {reaction} of {}",
+                self.inner.reactions().len()
+            )));
+        }
+        Ok(self
+            .inner
+            .routes(reaction)
+            .iter()
+            .map(|r| (r.reactant, r.product, r.spins.clone()))
+            .collect())
+    }
+
+    /// Form site `site` at a constant `rate` (amount per second) in the
+    /// state `state` (trace 1, Hermitian, positive semidefinite), beside the
+    /// reactions; returns the source's index. A product of a radical pair
+    /// formed at `G` pairs per second is `add_source(site, G·Φ_P,
+    /// solution.product_on(P, …))`. The state is fixed (not recomputed on
+    /// field events). In the rotating frame its elements of non-zero
+    /// coherence order of some isotope are dropped; in the laboratory frame
+    /// a state with elements between different total `M` is refused.
+    fn add_source(
+        &mut self,
+        site: usize,
+        rate: f64,
+        state: ComplexMatrixArg<'_>,
+    ) -> PyResult<usize> {
+        let (d, data) = square_complex("state", &state)?;
+        let state = CMatrix::from_row_slice(d, d, &data);
+        self.inner.add_source(site, rate, &state).raise()
+    }
+
+    /// `[(site, rate, state)]` of each source, the states as stored
+    /// (normalised).
+    fn sources<'py>(&self, py: Python<'py>) -> Vec<(usize, f64, Bound<'py, PyArray2<C64>>)> {
+        self.inner
+            .sources()
+            .iter()
+            .map(|(site, rate, state)| (*site, *rate, cmatrix(py, state)))
+            .collect()
+    }
+
+    /// The amounts after `t` (s): the sites', then the species'.
+    fn amounts<'py>(&self, py: Python<'py>, t: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let x = &self.inner;
+        Ok(py.detach(|| x.amounts(t)).raise()?.into_pyarray(py))
+    }
+
+    /// The same reactions starting with the amounts after `t` (s), to go
+    /// on from states returned by `evolve` after delays of `t`.
+    fn advanced(&self, py: Python<'_>, t: f64) -> PyResult<Self> {
+        let x = &self.inner;
+        Ok(Self {
+            inner: py.detach(|| x.advanced(t)).raise()?,
+        })
+    }
+
+    /// The names of the species without spins.
+    #[getter]
+    fn species(&self) -> Vec<String> {
+        self.inner
+            .species()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// `[(SpinSystem, initial amount)]`.
+    #[getter]
+    fn sites(&self) -> Vec<(PySpinSystem, f64)> {
+        self.inner
+            .sites()
+            .iter()
+            .map(|s| {
+                (
+                    PySpinSystem {
+                        inner: s.system.clone(),
+                    },
+                    s.concentration,
+                )
+            })
+            .collect()
+    }
+
+    /// Thermal equilibrium of every site times its initial amount.
+    fn thermal_state<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyArray2<C64>>>> {
+        Ok(matrices(py, &self.inner.thermal_state().raise()?))
+    }
+
+    /// Apply pulses on isotopes, delays, fields and sweeps from the initial
+    /// amounts; states unnormalised (trace = amount), in and out.
+    fn evolve<'py>(
+        &self,
+        py: Python<'py>,
+        states: Vec<ComplexMatrixArg<'py>>,
+        events: Vec<PyRef<'py, PyEvent>>,
+    ) -> PyResult<Vec<Bound<'py, PyArray2<C64>>>> {
+        let states = self.states(&states)?;
+        let ev = self::events(&events);
+        let x = &self.inner;
+        Ok(matrices(py, &py.detach(|| x.evolve(&states, &ev)).raise()?))
+    }
+
+    fn to_json(&self) -> String {
+        self.inner.to_json()
+    }
+
+    #[staticmethod]
+    fn from_json(text: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Reactions::from_json(text).raise()?,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Reactions(sites={}, species={}, reactions={})",
+            self.inner.sites().len(),
+            self.inner.species().len(),
+            self.inner.reactions().len()
+        )
+    }
 }
 
 /// Chemical exchange between spin systems (Bloch–McConnell in Liouville
@@ -1240,6 +1754,18 @@ impl PyExchange {
         let (x, p) = (&self.inner, &profile.inner);
         let (value, grad) = py.detach(|| x.profile_transfer(p, &b)).raise()?;
         Ok((value, real_array(py, grad)))
+    }
+
+    /// The stated error of the relaxation and exchange interpolated over
+    /// the profile's field range (relative to their largest entry) and the
+    /// number of fields it was built from.
+    fn profile_relaxation_error(
+        &self,
+        py: Python<'_>,
+        profile: PyRef<'_, PyProfile>,
+    ) -> PyResult<(f64, usize)> {
+        let (x, p) = (&self.inner, &profile.inner);
+        py.detach(|| x.profile_relaxation_error(p)).raise()
     }
 
     /// Optimise a field profile with L-BFGS from `start` (fields within

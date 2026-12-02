@@ -24,7 +24,9 @@ mod noise;
 mod nv;
 mod optimization;
 mod photonics;
+mod propagation;
 mod qec;
+mod radical_pair;
 mod reduced;
 mod simulation;
 mod slow;
@@ -215,5 +217,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     spin::register(m)?;
     nv::register(m)?;
     symmetric::register(m)?;
+    propagation::register(m)?;
     Ok(())
 }

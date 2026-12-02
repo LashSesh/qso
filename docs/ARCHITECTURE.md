@@ -9,6 +9,7 @@ the rustdoc (`cargo doc -p metatron-qso-rs --open`).
             ┌─────── qso CLI ─── Python (PyO3) ─── WebAssembly ─┐
 chemistry   │ fermion operators · mappings · FCIDUMP · full CI · │
             │ UCCSD / k-UpCCGSD · ADAPT-VQE                      │
+            │ integrals · Hartree–Fock · MP2 · CCSD(T)           │
 algorithms  │ VQE · QAOA (+ mixers, QUBO) · Grover · QFT/QPE ·   │
             │ excited states · geometry · time evolution ·       │
             │ amplitude estimation · classifier · models         │
@@ -18,6 +19,7 @@ walks       │ CTQW · quotients · transfer · coined/Szegedy ·     │
             │ search · walk circuits · dephasing · classical ·   │
             │ interacting walkers · orbitals (open walks)        │
 mitigation  │ readout calibration · ZNE · PEC · Pauli twirling    │
+propagation │ Pauli strings in the Heisenberg picture · bounds    │
 estimation  │ estimates with errors · shot allocation · shadows   │
 backend     │ statevector / density-matrix / device backends      │
 quantum     │ StateVector · Circuit · plans (fusion, blocking) · │
@@ -206,12 +208,80 @@ frame update for each gate is derived once.
   outcomes of the reference into random flips. Noise is applied by
   geometric skipping, at a cost proportional to the number of errors.
 - **Error models.** Every noise operation contributes an X and a Z
-  component per qubit, and every noisy measurement a flip. The components
-  are propagated, without randomization, as up to 4096 frames per pass;
-  the detector and observable rows of the pass are read back as each
-  component's signature. Independent error terms (the exact decomposition
-  of depolarizing channels into Paulis) take the XOR of their components'
-  signatures, and terms with equal signatures merge.
+  component per qubit, and every noisy measurement a flip. Their
+  signatures come from one pass backwards through the circuit (1.61),
+  which holds for every qubit the detectors and observables an X and a Z
+  there would flip, and for every measurement record not yet passed the
+  effect of its flip: each operation acts as the transpose of its action
+  on frames (a gate's steps from `apply_clifford` recorded and undone in
+  reverse, S as `x ^= z`, CX as `x_c ^= x_t, z_t ^= z_c`; a measurement
+  adds its record's effect to its qubit's X and clears its Z, as frames
+  drop the Z of a measured qubit; a reset clears both; a detector appends
+  its index to its records' effects, in descending order so that each
+  append is constant time). The signatures equal those of frames
+  propagated forwards (kept as the test's reference), in time linear in
+  the circuit. Independent error terms (the exact decomposition of
+  depolarizing channels into Paulis) take the XOR of their components'
+  signatures, and terms with equal signatures merge as the pass goes, so
+  that a model holds only its distinct errors (`explain_errors` alone
+  keeps every component). The same pass checks that the detectors and
+  observables are deterministic: a fresh qubit (after a reset or a
+  measurement, or at the start) is a Z eigenstate of either sign, so the
+  Z effect there must be empty, which is what the frame sampler's random
+  Z frames test.
+- **Repeated blocks** (`qec/repeat.rs`, 1.61). A `RepeatedCircuit` is a
+  tree of blocks: operations whose records count back from the operation
+  (Stim's `rec[-k]`), and repeated blocks with their measurements,
+  detectors and operations per iteration. Stim's importer emits into a
+  `Sink`: a flat circuit expands every block, the repeated builder keeps
+  it; the memory experiments mark where each round starts, and rounds 2
+  to n become the block of their second round. Sampling walks the
+  expansion and keeps the last `lookback` records in a ring (record r in
+  slot r mod lookback), so the shots equal those of the expanded circuit.
+  The model's pass backwards runs a block's iterations from the last;
+  before each it keeps a copy of the state, and when the state after it
+  equals that copy with every detector and record lowered by one
+  iteration's, every earlier iteration's contributions are the last
+  one's lowered again: the merged contributions of the last iteration
+  (kept per open block) are added shifted, and the pass jumps to the
+  block's start with the state shifted. A contribution whose key does not
+  shift (no detectors, or a block without detectors) is added once with
+  `1 − 2q = (1 − 2p)^j` for its j iterations. A block without operations
+  (TICK, or noise that cannot happen) is left out when it is built.
+  Merging is associative, so the model equals the expanded one's up to
+  the rounding of merged probabilities.
+- **Heralded errors** (`qec/circuit.rs`, `qec/dem.rs`, `qec/herald.rs`,
+  1.66). Stim's `HERALDED_ERASE` and `HERALDED_PAULI_CHANNEL_1` are
+  variants of the non-exhaustive `ExtendedOp`, kept in a side table of
+  the circuit (position, operation) so that `operations()` stays a slice
+  of `QecOp`; `steps()` merges both in order, and every walker (the
+  sampler, the pass backwards, the Stim reader and writer, the repeated
+  builder) matches `CircuitStep` and `ExtendedOp` exhaustively, so a new
+  variant fails to compile wherever it must be handled. Each target adds
+  a herald record. The sampler zeroes it, draws the shots that fire, and
+  for each draws the Pauli (an erasure one of four, the Pauli channel by
+  Stim's order X, Z, Y, I); circuits without them draw the same random
+  stream as before. In the pass backwards a heralded target is a
+  *disjoint* channel over the basis (Z effect, X effect, herald effect):
+  its eight outcome probabilities run Stim's merging loop
+  (`error_analyzer.cc`), which moves the mass of outcomes with equal
+  effects onto the lowest, and with decomposition Stim's per-outcome
+  decomposition without the single-error rule. The tracker remembers,
+  per record, the detector whose record list (pairs cancelled) is that
+  record alone; when the herald's pending effect is exactly that
+  detector, the detector owns the herald, and the heralded model keys
+  the channel's rate and its X and Z parts by it (`HKey::Rate`,
+  `HKey::Part`; never-empty keys, so `REPEAT` folding shifts them with
+  the rest). `ConditionedDecoder` renumbers the ordinary detectors
+  compactly, lists the base errors and then every part not yet among
+  them as slots (a slot only heralds turn on has probability 0: an
+  infinite union-find length, a disabled matching edge, the largest
+  BP prior), and per shot XORs the fired heralds' parts into the slots
+  they touch (½ absorbing exactly), sets the touched lengths, weights or
+  priors through crate-private hooks, decodes, and restores them from
+  the base arrays. Union-find first merges the erased edges (p = ½) and
+  then grows the clusters whose roots are odd; sparse matching keeps a
+  fixed weight scale chosen so that no conditioned weight overflows.
 - **Decoding.** The matching graph has a node per detector plus one
   boundary node. Union-find growth is event-driven: each round finds the
   frontier edges of the growing clusters, advances all of them by the
@@ -303,6 +373,67 @@ frame update for each gate is derived once.
   every combination of a channel's Paulis it takes the XOR of their
   signatures and keeps those equal to the error's effect, as
   `CircuitFault`s with the operation index.
+- **Decoding in windows** (`qec/window.rs`, 1.57). The model's errors
+  of probability above zero are indexed by their first detector's layer;
+  a window's errors are those whose first layer lies in it, in the
+  model's order, with their detectors beyond the window cut off. The
+  window's model in its own detector indices is the key of its shape
+  (probability bits, local detectors, observables), and windows of equal
+  shape share one decoder; each window keeps the indices of its errors
+  into the model. A stream holds the syndrome as bits and decodes a
+  window once its last layer is in; the batch is a stream given every
+  layer at once. For matching, `SparseMatchingDecoder::decode_matches`
+  returns the matched pairs with the observables of their paths and, for
+  a match to the boundary, the graph edge it ends on (carried in the
+  compressed edges of the region growth): a path flips only its two
+  events, and a boundary edge that was cut off at the window's end
+  flips its detectors beyond the window. For BP+OSD the committed errors
+  flip all their detectors.
+- **Parallel windows** (`qec/window.rs`, 1.61). The layout alternates
+  windows of the first pass (`buffer + commit + buffer` layers, with
+  every error that touches them and their outside detectors dropped) and
+  seams (the `buffer + span` layers between two commit regions, with the
+  errors inside them only, and a fallback with those that reach out).
+  With the gap at `buffer + span`, what a first-pass window commits
+  (pairs in it, and the cut-off detectors of a boundary edge, at most
+  `span` layers out) never reaches another's commit region, so the pass
+  decodes on the detection events as given, each thread on its own copy
+  of the decoders, and the commits are applied afterwards; the seams
+  touch only themselves. A stream decodes the windows in the order
+  first₀, first₁, seam₀, first₂, seam₁, … with first-pass windows
+  reading the events as given (kept apart from the syndrome), which
+  gives the batch's prediction.
+- **Failure rates below sampling** (`qec/splitting.rs`, 1.52). The model
+  without decomposition is the error distribution; the decoder is built
+  for each rate's circuit as `DecoderChoice::build_for` builds it, and a
+  configuration's syndrome is the XOR of its errors' detectors. The start
+  rate is sampled by geometric jumps per error over blocks of 16 384
+  shots (in parallel), which gives both the rate and failing
+  configurations to start from. A chain holds a configuration and its
+  membership bits; a step removes a member, adds a non-member or swaps a
+  member for a neighbour (precomputed lists of errors sharing a
+  detector), with the Hastings factors `|E|/(N − |E| + 1)`, `(N −
+  |E|)/(|E| + 1)` and the neighbour counts. The Metropolis test on the
+  probabilities comes first, so only moves it accepts are decoded. After
+  the burn-in, runs of one configuration are stored with their counts.
+  The samples of a rate are then decoded by the next rate's decoder
+  (each distinct configuration once per chain) for `x = ln(q₁/q₀)`, and
+  Bennett's `ln C` is iterated to the fixed point in logarithms (sigmoids
+  instead of exponentials). Chains of one rate run in parallel, each
+  with its own decoder and a forked stream of the seed. A chain of rate
+  `k` enters ratio `k` forward and ratio `k − 1` backward; its relative
+  deviations in the two (`A_c/a − 1` and `B_c/b − 1`) are subtracted per
+  chain before their spread, so the covariance of consecutive ratios is
+  in the error. `leading_failures` enumerates the logical errors that
+  cannot be split into undetectable parts by the search of the distance
+  (growing from the lowest fired detector by errors of higher index),
+  deduplicated as sorted sets; it decodes every configuration of at most
+  `⌈d/2⌉` errors when they are few enough, else the subsets of `⌈d/2⌉`
+  errors of those logical errors; `enumerated_failure_rate`
+  walks all sets in lexicographic order from each first error, in
+  parallel, and bounds the rest by the distribution of the number of
+  errors (a Poisson-binomial with an absorbing last state, so the tail is
+  never a difference).
 
 ## Matrix-product states (`mps/`)
 
@@ -465,6 +596,95 @@ layered PEC and PEA are density matrices, trajectories, or
 matrix-product states on which every channel, a mixture of unitaries,
 is one of its unitaries.
 
+## Pauli propagation (`propagation/`)
+
+`propagate` carries an observable backwards through a noisy circuit,
+`O ↦ G†OG` per gate and `O ↦ E†(O)` per channel, as a table of Pauli
+strings with real coefficients, and reads `Tr(ρ O)` in a product state at
+the end. A string is two bit masks of `W = ⌈m/64⌉` words on the `m`
+qubits of the light cone, so registers of up to 16384 qubits cost words
+for the cone only.
+
+**Ops.** Every layer compiles, in time order, to ops of two kinds. A
+local op on `k ≤ 4` qubits is a table of the images of all `4ᵏ` local
+strings, `P_b ↦ Σ f·P_{b′}` (`b = xbits | zbits << k`), shared through
+an `Arc` and cached by gate kind and angle bits, never by qubits:
+
+* Clifford gates get their signed images from the tableau's rules
+  (`stabilizer/rules.rs`, shared with `StabilizerState`), applied to a
+  local string with the gate's inverse;
+* rotations `exp(−iθG/2)` split an anticommuting string into
+  `cos θ·P + sin θ·(iGP)`, the phase of `iGP` from the product rule of
+  `PauliString::multiply`;
+* other gates (controls included) and the adjoints of channels get
+  transfer matrices `2^{−k} Re Tr(P_a U† P_b U)` and
+  `2^{−k} Re Tr(E(P_a) P_b)` from `instruction_matrix` (moved from the
+  MPS code into `quantum/gates.rs`) and the channel's superoperator.
+
+Entries with `|T| ≤ 10⁻¹⁴` are snapped to zero and their magnitude kept
+as the column's residual, so rotations at multiples of π/2 and Pauli
+channels become signed permutations. A Pauli–Lindblad layer is a
+diagonal op: the generators as sparse lists of their factors (so a
+wide layer of low-weight generators costs memory by its factors), and a
+string's factor
+`exp(−2α Σ λ_k)` over the anticommuting generators, summed in generator
+order.
+
+**Plan.** In propagation order every op gets the as-soon-as-possible
+level of its full support, which only swaps ops on disjoint qubits.
+Walking that order from the observable, the set of letters every qubit
+may carry is tracked, from every image of a table, the snapped ones
+included (the exact map carries them on, and the bound counts them
+through every later op): an op that leaves every string it can meet
+unchanged is removed (this covers every op off the strings' support,
+since adjoint channels and unitaries are unital), and a Pauli–Lindblad
+generator is cut to the factors some possible letter anticommutes with.
+The remaining qubits are relabelled `0..m`, the kept ops levelled again,
+and consecutive levels of bijections (Clifford tables, Pauli channels,
+diagonal ops) form one in-place pass; every other level is a splitting
+pass.
+
+**Passes.** The table is a structure of arrays, `2W` words and one
+coefficient per string. An in-place pass rewrites every chunk of 4096
+strings independently, in parallel. A splitting pass reads the table in
+batches of 16 chunks: phase A (parallel over chunks) drops strings below
+`min_coefficient` or above `max_weight`, expands every other string into
+its images under the level's ops and sorts the images into 64 shards by
+the top bits of a fixed hash (multiply–xorshift and the splitmix64
+finaliser, no random state); phase B (parallel over shards) inserts each
+chunk's images, in chunk order, into the shard's open-addressing index
+(power-of-two capacity, load at most one half, a 32-bit tag beside the
+row), adding the coefficients of equal strings and the sum of their
+magnitudes. Closing the pass drops strings whose coefficient is at most
+`2⁻⁵⁰` of that sum (exact cancellations up to rounding) and concatenates
+the shards in shard order. Below 4096 strings (or images to merge) the
+chunks and shards run on the calling thread, which saves the dispatch of
+tasks (tens of microseconds) on deep, narrow circuits and changes neither
+the work nor its order. Every string lives in one shard and is summed
+in (chunk, row, image) order, and chunks and batches have fixed sizes, so
+the result is bit-identical for any number of threads and in the serial
+build. Images held before merging count towards `max_terms`; exceeding it
+is an error. Peak memory is that of a splitting pass: the batch's images
+next to the shards' rows, index and magnitudes (about 100 bytes per
+string at `W = 1` when no images merge).
+
+**Bound.** A dropped, snapped or cancelled magnitude `|c|` changes the
+value by at most `|c|` times the norms of the maps between it and the
+start: 1 for adjoint channels and unitaries (unital and completely
+positive), `e^{2|α| Σ λ_k}` for a Pauli–Lindblad layer with `α < 0`, over
+the generators left after the light-cone cut. These products are
+computed per pass at compile time (a value that is not finite, or one
+whose product with the observable's 1-norm is not, is an error), and
+`truncation_bound` sums them with the magnitudes. A coefficient, value or
+bound that overflows on the way is an error too, never a result.
+
+**Devices.** `device_layers` compiles a circuit against a Markovian
+device with `noise::device::Program::compile` and turns its segments
+into gate layers and its channels into channel layers. The per-qubit
+entry limit of device models is checked through
+`DeviceModel::validate_entries(max)`, 34 for the simulators and 16384 on
+this path (`device_from_json`).
+
 ## Spin dynamics (`spin/`)
 
 A `SpinSystem` works on dense density matrices over the product basis of
@@ -534,8 +754,18 @@ symmetric tensors; the isotropic average of their correlations makes the
 superoperator a sum of 30 independent terms `[𝒬, [Y(𝒬), ·]]`, with
 `𝒬 = Σ_k (A^k : E_μ) Q^k,S_ab` and `Y` the multiplication by `J(ω_mn)` in
 the eigenbasis of the laboratory-frame `H` (its blocks by total `M`).
-The 30 terms are kept as sparse operators on the basis states ordered by
-label (every label's states contiguous), `𝒬` from the local two-spin
+Beyond isotropic tumbling (`spin/redfield/motion.rs`) the `E_μ` with one
+`J` become modes: rotational diffusion with tensor `D` acts on the
+traceless tensors as `M = −Σ_ab D_ab G_a G_b` (`G_a` the rotation
+generators), a symmetric 5 × 5 matrix whose eigentensors `V_j` and rates
+`λ_j` replace `E_μ` and `1/τ_c`; model-free internal motion adds, per
+group of interactions, the modes `λ_j + 1/τ_f` and `λ_j + 1/τ_s` with
+weights `√(1 − S_f²)` and `√(S_f² − S²)` on the group, and scales every
+interaction's overall mode by its `S`. Each mode `(λ, w)` gives six terms
+with `𝒬 = Σ_k w_k Q^k,S_ab` and `J(ω) = λ/(λ² + ω²)`; spin symmetries
+must keep `Σ w_k w_l` over the modes of each rate (rates within 10⁻⁹
+grouped). The terms are kept as sparse operators on the basis states
+ordered by label (every label's states contiguous), `𝒬` from the local two-spin
 tensors and `Y(𝒬)` from one pair of eigenblocks at a time (entries below
 10⁻¹⁵ of their pair's largest dropped as rounding), together with the
 part of `Σ w 𝒬Y` within each label. A column `R(|a⟩⟨b|)` of a
@@ -566,6 +796,143 @@ column. Steady states replace one population equation per site by
 `Tr Δ_s = 0`, scale rows and columns, and solve by fully pivoted LU,
 refusing pivots below 10⁻¹² of the largest.
 
+One term emitter (`Exchange::terms`) feeds both the dense blocks and the
+sparse ones (`spin/exchange/sparse.rs`): triplets per joint block, counted
+first so that the memory is known before they are kept, the mean
+precession of a coherence block subtracted from its diagonal and the
+drift of the zero-order block kept as a column. A block propagates by a
+dense exponential or by `expv` (`krylov.rs`, generic over an `Operator`),
+whichever the estimates make cheaper; the drift enters `expv` as an
+augmented coordinate (`Augmented`: a sparse block, extra columns and the
+coordinates' own small matrix) whose value is the size of the deviation,
+so the tolerance follows the deviation. Steady states beyond the dense
+limit solve `(G − Σ_s ρ_s t_s t_sᵀ) x = −f` by GMRES with full
+orthogonalisation (restarted beyond a quarter of the memory limit),
+preconditioned in the eigenbasis of every site's Hamiltonian
+(`sparse/secular.rs`): per label block `V† X V`, the slow elements of all
+sites through one scaled, fully pivoted LU of the generator restricted
+to them (its columns from sparse products with the eigen-elements, in
+parallel; small pivots refuse the steady state as not unique), the fast
+coherences divided by `−iω − γ̄`. Field profiles (`sparse/field.rs`)
+split every joint block into the coherent `C₀` and `C_Z` (from
+`generator_entries` with no relaxation) and the rest `R(B)` (the terms
+with zero Hamiltonians), interpolate `R` on Chebyshev–Lobatto nodes in a
+`SparseFamily` per block, and evaluate with the Taylor substeps and
+Gauss–Legendre pairing of `control/sparse.rs`.
+
+Reaction kinetics (`spin/exchange/kinetics.rs`) uses the same joint
+blocks with amounts that change. The amounts follow their rate equations
+alone (Dormand–Prince, 10⁻¹²). The deviation `σ_s − c_s(t)/d_s` stays
+traceless: the gains and losses of `c_s/d_s` and `−ċ_s/d_s` cancel in its
+identity part, so `Tr σ_s = c_s` exactly. A step of `h` takes the
+generator with the amounts at its midpoint and the inhomogeneous terms
+(the relaxation's drift times `c_s`, gains and losses of `c_s/d_s`, fresh
+states of reactions without a source, `−ċ_s/d_s`) as the quadratic
+through their values at the start, midpoint and end, integrated exactly
+by two more coordinates `u₁ = s/h`, `u₂ = (s/h)²/2` in the augmented
+exponential (dimensionless, so that fast reactions do not unbalance the
+exponential); steps `h` and `h/2` are extrapolated (the rule is
+symmetric). Steps follow the kinetics: at most 2 % of the amounts turned
+over and 2 % change of every reaction rate that still matters. The
+generator's parts (each site's evolution and relaxation, `−1` on the
+elements of every reactant site, the transfer of every reaction with a
+source) are kept per joint block on their shared pattern
+(`SparseFamily`) and combined with the pseudo-rates at a step's
+midpoint; the step's block is then exponentiated densely, as before, or
+by `expv` on an `Augmented` operator with the three coordinates
+`[u₁, u₂, 1]`, scaled to the deviation.
+
+Reactions are reduced to feeds per product site (`Reactions::feeds`):
+fresh spins only (a drift times the rate), a transfer from one reactant
+(a member with its pseudo-rate, as above), or spins from both reactants
+(`Bilinear`). The last is quadratic in the states and is split exactly:
+transfers from each reactant with the other's reference `1/d + ŷ` in its
+spins (`ŷ` the order-zero part of the reduced, normalised deviation, so
+the blocks of coherence order stay apart; `Reduced` groups a reactant's
+basis states by its traced spins and places its carried ones in the
+product's basis), the drift `v(1/(d_A d_B) − ŷ_A ⊗ ŷ_B) ⊗ ρ_fresh`, and
+the remainder `k Emb((x_A' − c_A ŷ_A) ⊗ (x_B' − c_B ŷ_B) ⊗ ρ_fresh)` over
+the product's elements of every order. The transfers' entries are fixed
+(`skeleton`), held in the family by a `Pattern` member of weight zero,
+and set each step at their `places` in the combined block; the drift and
+the remainder join the quadratic inhomogeneous term (blocks the
+remainder reaches are augmented whatever their order). `midpoint`
+predicts the midpoint and end with the start's references and remainder,
+then repeats the step with the predicted midpoint's references and the
+remainder at the three nodes until the end settles (`Step::converged`);
+`delay` repeats a step at a quarter when it does not settle, checks
+steps whose remainder matters against their halves, and shortens them
+first where the remainder turns faster than they resolve
+(`resolved_step`: the reactants' coherences between eigenstates of their
+Hamiltonians above `1/(4h)`, which the quadratic and the halves alike
+would miss, bounded against the tolerance); the longest step and the
+work are kept over the delays of one evolution (`Pace`). Every transfer takes
+its source's trace off the product's first population: the deviations'
+traces are zero, but `C → A + B` would feed them into two products and
+let rounding grow.
+
+Electrons and ¹⁴N (1.65) are two more variants of `Isotope`, appended
+after ³¹P so that the derived order, the carriers' map and existing JSON
+are unchanged. `Isotope::ALL` keeps the six nuclei of 1.33, since its
+length is public; code that walks the kinds of spin present (the labels
+of `blocks.rs`, the isotopes of exchange and its carriers) walks the
+crate-private `Isotope::EVERY`, never `ALL`, or it would silently drop
+the new kinds from the labels. An electron's g-value is its `shift` in
+ppm of `g_e`, so the Zeeman terms, frames, labels, jumps and thermal
+states of 1.33 serve it unchanged; hyperfine couplings and exchange are
+couplings in Hz (secular between an electron and a nucleus in the
+rotating frame, as between any two isotopes).
+
+Radical pairs (`spin/radical_pair.rs`, `spin/radical_pair/solve.rs`)
+solve `𝓛(X) = −ρ₀` for `X = ∫₀^∞ ρ dt`, the generator split as
+`𝓛(X) = −i(AX − XA† − σX) + 𝓕(X)` with `A = H − μ − (i/2)(K + Γ)`
+(`K = k_S P_S + k_T P_T`, `Γ = Σ L_j†L_j`, `μ` the block's mean diagonal of
+`H`, a real scalar that cancels exactly and keeps the laboratory frame's
+Zeeman energies out of the arithmetic), the scalar `σ = i(k_E + c/2)` and
+the feed `𝓕(X) = Σ L_j X L_j† + (c/2)WXW` (`c = (k_S + k_T)/2` for the
+term of Jones, Maeda and Hore, which is a Lindblad term with jump
+`√(c/2)W`; 0 for Haberkorn's). `W = P_T − P_S` is the permutation that
+swaps the two electrons' digits, so `P_S`, `P_T` and `W` are never stored:
+`(WX)[r, c] = X[π(r), c]`. `H`, `W` and the jumps (each `I₊`, `I₋` or
+`I_z`, at most one entry per column) keep the labels of `blocks.rs`, so a
+start without coherences between labels (every birth; entries below
+10⁻¹⁴ of the largest count as zero) gives a block-diagonal `X`, and each
+jump maps a diagonal block into another; a start with such coherences is
+solved as one block of all states. Without jumps only the blocks the
+start occupies are solved; with them, all. Each solved block gets the
+complex Schur form of `A_b` (`linalg/sylvester.rs`), in parallel through
+`parallel::map_tasks`. With Haberkorn's term and no jumps `𝓕 = 0` and each
+block is one Sylvester solve on that form, Hermitised and refined at most
+twice while its backward error exceeds `10³ε`. Otherwise the blocks'
+vectorised `X_b` form one system for the restarted GMRES of
+`linalg/gmres.rs` (restart 30, at most 3000 iterations, the
+backward-error stop at 10⁻¹³ with `‖𝓛‖` bounded by
+`2 max ‖A_b‖₁ + |σ| + c/2 + Σ max|κ_j|²`), applied by block products,
+precomputed jump maps and the permutation, and preconditioned on the
+right by the Schur solves. A state that never decays makes `𝓛` singular:
+without jumps exactly when `A_b` has a real eigenvalue on an occupied
+block (then `2·slowest_decay + k_E ≈ 0`, tested at 10⁻¹⁴ of `‖A_b‖₁` before
+any solve, for both terms); with jumps the preconditioner's gap is
+tested the same way, and states the jumps leave alone are caught by the
+residual `‖𝓛X + ρ₀‖/‖ρ₀‖ ≤ 10⁻⁶` of the result, since GMRES on a singular
+system can return an `X` grown without bound with a tiny backward error.
+Work (Schur forms `200n³`, Sylvester solves `250n³`, GMRES iterations
+`72Σn³`) and memory are estimated before anything is factorised and
+checked against `MAX_RELAXATION_WORK` and `MAX_RELAXATION_MEMORY`. Yields
+and CIDNP are traces of `X` against the permutation and the nuclei's
+`m`; the products' nuclear states are partial traces of `k_P P_P X`, and
+`product_on` places them through the routes of exchange (`carry_state`
+in `exchange.rs`, which checks a 1.59 channel and runs its `transfer`).
+`evolve` exponentiates the blocks of `A + μ` in Hilbert space (Haberkorn,
+no jumps) or the generator, assembled densely over the blocks
+(`generator_dense`, also the tests' oracle), in a Liouville space of at
+most `MAX_LIOUVILLE_BLOCK` elements. A source of `Reactions` (`Source`,
+a private field that JSON omits when empty) adds `rate` to the site's
+amount equation and `rate·(ρ − 1/d)` to its drift, through the same
+`push` as fresh states, which keeps order-zero blocks only: in the
+rotating frame a source's coherences of non-zero order are dropped,
+and in the laboratory frame they are refused when added.
+
 Optimal control (`spin/control.rs`) evaluates the transfer `Re Tr(C†
 ρ(T))` of piecewise-constant controls and its gradient in one forward and
 one backward pass. Without relaxation each step's `H_k` is diagonalised:
@@ -582,10 +949,10 @@ derivative act on vectors only: `e^{LΔt}x` and the upper block of
 substeps of norm ½, summed until a term falls below rounding. Bounded
 amplitudes and fields are mapped by a sine from free variables (Hz for
 rf, a twentieth of the range for fields), and L-BFGS sees the objective
-divided by its natural size. Field profiles of an exchange use the same
-block exponentials per coherence-order block (a field keeps the orders),
-with the field derivative of the whole generator by Richardson-
-extrapolated central differences.
+divided by its natural size. Field profiles of an exchange take the
+sparse joint blocks with the interpolated rest (see above); the dense
+block exponentials with the field derivative of the whole generator by
+Richardson-extrapolated central differences remain for the tests.
 
 Rf controls with relaxation (`spin/control/sparse.rs`) keep that
 generator sparse: one block of all `d² + 1` elements from the column
@@ -616,6 +983,53 @@ alone when those put the problem fourfold over a limit) and from the rf
 directions, built and reduced for their exact norms; an evaluation counts
 its operations and stops at the limit, as a series may need more terms
 than estimated.
+
+Field profiles with relaxation (`spin/control/sparse/field.rs`) use the
+same blocks. The generator of a field `B` is `−i[H₀ + B·H_Z, ·] + R(B)`:
+the Hamiltonian part is two fixed sparse operators, and the relaxation
+`R(B)` (Lindblad, Redfield and the drift column towards the thermal
+state) is built once per optimisation at the Chebyshev–Lobatto nodes of
+the profile's range, 5, 9, 17 or 33 (each level contains the last's
+nodes, so a level reuses the builds before it). The level stops when the
+interpolant's two highest Chebyshev coefficients fall below `10⁻¹⁰` of
+the relaxation's largest entry, and of the drift column's own; that size
+is its stated error (an estimate from the node values), and a range
+whose error stays above `10⁻⁶` at 33 nodes is refused, as is a level
+whose memory (its blocks and their family at once) or build work would
+exceed the limits. `ρ_eq − 1/d` of the drift is formed per diagonal
+entry as `expm1(Σ_i log1p(L_i p_i − 1))/d`, each spin's excess from
+`expm1` of its level differences, so that it keeps its digits at any
+polarisation. The node
+matrices are kept on the union of their patterns (`SparseFamily` in
+`krylov.rs`), so `R(B)`, its adjoint and its derivative `R'(B)` are
+weighted sums of value arrays with the weights
+`a_j(x) = Σ_m α_mj T_m(x)` of the interpolant (and `T'_m = m U_{m−1}`
+for the derivative). A step's gradient pairs the costate with the two
+directions `−i[H_Z, ·]` and `R'(B)` by the Gauss–Legendre rule of the rf
+case, so the field derivative is the interpolant's, exact to rounding,
+instead of the Richardson differences of the dense generator.
+
+Redfield relaxation applied without storing it
+(`RedfieldBlocks::apply_products` in `spin/redfield.rs`) works on the
+block's `d × d` matrix `X` in the positions of the grouping: an index of
+the block's entries (and of their transpose), then per term `XY`
+(a row of `Y` per element) and `𝒬(XY)` (each row of `𝒬` on a live row
+meets only the span of its target label), and `(𝒬X†Y)†` read through the
+transposed index; the left products `Σ w 𝒬Y` within labels (as 1.41
+keeps them) for `𝒬Y X + X(𝒬Y)†`, their adjoint for `R†`. The terms run in
+parallel, each into its own vector of the block, summed in order.
+`MatrixFree` in `blocks.rs` is the Krylov `Operator` of a block planned
+that way: `sparse_base` (the columns without Redfield) plus the products.
+`redfield_field` builds the terms of `R(B)` and `R'(B)` from the
+interactions per unit field (so the modes and weights hold at every
+field, the shielding's scaled by `B`), with `spectral_derivative` for
+`∂Y`: per pair of eigenblocks `Ỹ = J∘X̃`, `P = ω∘[H̃_Z, Ỹ] + [H̃_Z, ω∘Ỹ]`,
+`∂Ỹ = −P/(λ² + ω²)`. Field profiles past the interpolant's memory
+(`control/sparse/free.rs`) keep only the coherent operators; each step
+builds `J(B)` (the jumps and their drift, a sparse block), the Redfield
+terms and `R(B)(ρ_eq − 1/d)`, and the backward pass also the derivative
+terms, `J'` and `Δ'_eq` by Richardson differences; `step_gradient` is
+generic over the generator (`Linear`) and the direction (`Pairing`).
 
 NV centres (`spin/nv.rs`) use the secular Hamiltonian, which is block
 diagonal in the electron level `a` (`m = +1, 0, −1`) and, within a block,
@@ -662,6 +1076,31 @@ symmetric functions of the three levels of each orientation, which give
 `B²` and `B_⊥²` without solving the cubic. The signs of the projections
 come from `Σ_k B·n_k = 0`, and Gauss–Newton on the eight lines refines
 the field.
+
+The optical cycle with its nuclei (`spin/nv/anticrossing.rs`) works in
+the product basis of the seven electron levels (zero-field states, not
+eigenstates) and the nuclei: both triplets' Hamiltonians with the full
+hyperfine tensors are built by Kronecker products, the singlet carries
+the nuclear terms alone, and every jump is the electron's tensored with
+the identity on the nuclei, so no eigenbasis is needed. The Lindblad
+generator is assembled by `optics::Lindblad` as before and solved for
+its steady state by a full-pivot LU with the trace in place of one
+equation; its smallest pivot against the largest tells a unique steady
+state (no less than about the slowest rate over the fastest frequency,
+3·10⁻¹¹ in the tests) from a kernel of several states (10⁻²⁰), and below
+10⁻¹⁴ the state is refused. A microwave is kept in the laboratory frame: with `L₀`
+the undriven generator and `V` half the drive's commutator, the periodic
+steady state's harmonics satisfy `(L₀ − ikω) ρ_k + V(ρ_{k−1} + ρ_{k+1}) =
+0`. A matrix continued fraction from `R_{K+1} = 0` gives `ρ_k = R_k
+ρ_{k−1}` with `R_k = −(L₀ − ikω + V R_{k+1})⁻¹ V` (one LU per harmonic);
+the negative side follows from `ρ_{−k} = ρ_k†`, which on vectors `r + n c`
+reads `R_{−1} = P conj(R₁) P` with `P` the transposition; `ρ₀` solves
+`(L₀ + V(R₁ + R₋₁)) ρ₀ = 0` with the trace. `K` starts at 2 and doubles
+until `ρ₀` moves by less than 10⁻¹⁰ of itself, up to 64; the work of
+the rounds so far and the next (about `24 K m³` and a full-pivot LU per
+round, the first check counting the second round too) is checked before
+each round, and scans count their points against eight times that
+limit.
 
 The ¹³C bath (`spin/nv/bath.rs`) works with ideal pulses only, so the
 electron is in one of two levels at any moment. A sequence is parsed into
@@ -740,6 +1179,19 @@ until the multinomial tail is small, and a budget of operations ends the
 attempt early (the bound is then infinite and the stage-by-stage one
 applies).
 
+The commutator bound runs the same Horner scheme in place on two series
+at once, the exact one and a majorant with absolute values: an
+exponential `exp(τ ad_B)` only touches the strings that anticommute with
+B, each a two-dimensional rotation `Q ↦ cos(2bτ) Q − iφ sin(2bτ) R`
+whose Taylor coefficients go to higher degrees (processed from the top
+degree down, so nothing is conjugated twice). Every coefficient keeps
+its entries in a vector with a hash index and a list per qubit, so an
+exponential looks only at the strings on its own qubits. The majorant's
+coefficient of degree D is the sum of the norms of the nested
+commutators in the remainder of the commutator expansion. A second pass
+factors the step in the middle (`S' − AS = L T R`): forwards over the
+right half, backwards over the left half from `−A`.
+
 The repulsion integrals are screened before they are computed: one pass
 over the diagonal quartets `(ab|ab)` gives the Schwarz factor of every
 pair of shell groups, and the list of quartets keeps only those whose
@@ -759,6 +1211,37 @@ in the span of the encoded determinants by applying every Pauli term to
 each basis state and summing the images (single terms leave the sector,
 their sum does not). Up to 4096 determinants the matrix is diagonalised
 densely, beyond that the ground state comes from Lanczos.
+
+MP2 and coupled cluster (`chemistry/cc.rs`) work on the molecular-orbital
+integrals in full, from four quarter transformations: each reads the
+row-major tensor as a matrix, multiplies its last index by the orbital
+coefficients and moves it to the front, so the whole transformation is
+four matrix products. A closed shell in restricted orbitals is solved in
+spatial orbitals with the RCCSD equations in the intermediates of Koch et
+al. (PySCF's form), every other reference in spin orbitals with the
+equations of Stanton, Gauss, Watts and Bartlett, which carry the whole
+Fock matrix and so take ROHF's non-canonical orbitals. In spin orbitals
+the antisymmetrised integrals ⟨pq‖rs⟩ are kept once, with three blocks
+copied out as matrices (vvvv, oovv, vovv), and the costly terms are
+matrix products: the particle–particle ladder is `τ · ⟨ab‖ef⟩ᵀ` plus the
+hole–hole term `¼ (τ · ⟨mn‖ef⟩ᵀ) τ` and the singles' corrections
+through `τ · ⟨am‖ef⟩`, so the four-virtual intermediate W_abef is never
+built; W_mbej is a product of reshaped amplitudes and integrals. In
+spatial orbitals W_voov and W_vovo get their parts over (l, d) from
+products of reshaped amplitudes with (ld|kc) and (lc|kd), their
+contractions with t₂ are two more products, and the singles terms of
+W_vvvv come from t₁ᵀ times the (k × dac) block of (ov|vv). Each
+Jacobi step divides the residual by the orbital-energy denominators
+(the diagonal of the Fock matrix for ROHF) and DIIS extrapolates from the
+last `diis_space` amplitude vectors with their changes as errors,
+leaving out the first step from the MP2 amplitudes as PySCF does (with
+it, N₂ at 2.2 Å stalled). The
+closed-shell (T) loops over every triple (i, j, k) of occupied orbitals
+and builds W from its six pair permutations, the particle and hole terms
+of each a matrix product (over the virtual index d and the occupied index
+l; the form of Rendell, Lee and Komornicki); the spin-orbital (T) loops over i < j < k, with the
+connected triples as matrix products and a < b < c summed with the
+disconnected part.
 
 ## State geometry (`algorithms/geometry.rs`)
 
@@ -781,6 +1264,14 @@ VQD reuses the adjoint method with the observable `H + Σ β_j |ψ_j⟩⟨ψ_j|`
   depend on the number of threads.
 * Multi-start optimisers derive one independent stream per restart with
   `Rng::fork`, so parallel restarts are reproducible.
+* Pauli propagation merges equal strings in 64 shards chosen by a fixed
+  hash, each summed in a fixed order of chunks, rows and images, so its
+  values, bounds and operators are bit-identical for any number of
+  threads.
+* Radical pairs solve their blocks of labels as independent tasks,
+  collected in block order, and sum every trace sequentially; the Schur
+  solves and GMRES are bit-identical by design, so yields, CIDNP and
+  products are bit-identical for any number of threads.
 
 ## Gradients (`algorithms/gradients.rs`)
 
@@ -850,6 +1341,62 @@ Hamiltonians and Pauli sums on 2ⁿ amplitudes.
   vector sees (21 for a node of the 2²⁰-node hypercube), and its spectral
   decomposition gives limiting and time-averaged distributions exactly.
 
+## Sylvester, GMRES and banded solvers (`linalg/sylvester.rs`, `gmres.rs`, `banded.rs`)
+
+Three crate-internal tools, added for the transport to a trap (1.63);
+the GMRES also serves the exchange steady states (1.54), and both
+serve the radical pairs of 1.65.
+
+* **Schur form and Sylvester equations.** `SchurForm` holds nalgebra's
+  complex Schur form `A = QTQ†` (from `unpack()`; nalgebra's documentation
+  writes `QTQᵀ`, which is wrong for complex matrices). It is computed by
+  `Schur::try_new` with the deflation tolerance 10⁻¹⁴ and LAPACK's budget
+  of `30·max(10, n)` sweeps, never by `Schur::new`: with
+  `f64::EPSILON` the subdiagonal of `K_n` stalls at rounding level from
+  n = 16 on, and `Schur::new` has no budget, so it never returns. A
+  cyclic shift stalls at any tolerance; one retry on `UAU` with the
+  Householder reflection `U = I − 2vv†`, `v_k ∝ 1/√(k + 1)`, rescues it.
+  The vector of ones would not: it is an eigenvector of `K_n` and of every
+  cyclic shift, so the reflection would leave them unchanged. A second
+  failure is `NoConvergence`. The backward error `‖A − QTQ†‖_F/‖A‖_F` is
+  computed once, on matrices scaled by their largest entry (unscaled, it
+  underflowed to 0 for entries of 10⁻¹⁶⁰, a test).
+  `AX − XA† − σX = C` becomes `TY − YT† − σY = Q†CQ` in the same basis
+  (`A† = QT†Q†`) and is solved by the recursive blocked algorithm of
+  Jonsson and Kågström: split the larger side, solve the independent
+  half, update the other by a product and recurse, down to blocks of at
+  most 48, solved column by column from the last (Bartels and Stewart).
+  Matrices are planar (real and imaginary parts apart); a complex product
+  is four real `gemm` calls, in fixed panels of 64 columns run in
+  parallel from 2²¹ multiply-adds, so every entry is computed by the same
+  calls on any number of threads and the results are bit-identical. A
+  transposed left operand is copied to column-major storage first, since
+  nalgebra 0.35's small-matrix `gemm` (any dimension ≤ 5) reads past the
+  columns of a strided view.
+* **GMRES.** 1.54's restarted GMRES with right preconditioning, moved
+  step for step (one pass of modified Gram–Schmidt, complex Givens
+  rotations, sequential sums so the thread count changes no bit) with
+  its constants made parameters. Two rules are new and off by default, so
+  the exchange steady states keep their results bit for bit (a test
+  compares them with a copy of the 1.54 code): the backward-error stop
+  `‖b − Ax‖ ≤ tol·(‖b‖ + scale·‖x‖)`, renewed at every restart, which
+  ends iterations on operators applied with rounding far above `tol·‖b‖`;
+  and a relative breakdown test that ends a cycle once the new Arnoldi
+  vector is rounding noise, after which the true residual decides
+  between convergence (a singular but consistent system) and breakdown.
+  Each solve reports its iterations, backward error, a condition estimate
+  of the last cycle's triangle and the work spent against a budget.
+* **Banded LU.** `reverse_cuthill_mckee` orders a pattern so that
+  neighbours get nearby positions: per component a pseudo-peripheral
+  start (repeated breadth-first search from the smallest-degree node of
+  the last level while the depth grows), neighbours by degree and index,
+  the order reversed; every tie goes to the smaller index, so it is
+  deterministic. `BandedLu` is LAPACK's `zgbtf2` (unblocked LU with
+  partial pivoting in band storage, `U` widened by `k_l` rows for the
+  fill of row interchanges) with solves for `A` and `A†`; its entries
+  `n(2k_l + k_u + 1)` and work `8n·k_l(k_l + k_u + 1)` are checked before
+  the band is allocated. It is sequential.
+
 ## Automorphism groups (`graph/automorphism.rs`)
 
 A stabiliser chain is built point by point. For base point `b` and candidate
@@ -908,8 +1455,24 @@ agree with brute force on random graphs.
   `s_i = √(|C_i|/N)`) and hand the `k × k` problem to `DrivenWalk`.
 * Open walks on orbitals (`walks/symmetric.rs`): an operator invariant
   under a permutation group is constant on its orbits on ordered pairs.
-  The orbits come from union–find over the `n²` pairs, with every root the
-  smallest pair of its set, so one pass relabels them in order. The
+  Up to 8192 points the orbits come from union–find over the `n²` pairs,
+  with every root the smallest pair of its set, so one pass relabels them
+  in order. Beyond (`walks/symmetric/suborbits.rs`), the orbitals with
+  first point in an orbit `A` on points are the orbits of the stabiliser
+  `G_a` of `a = min A`, read through `(u, v) ~ (a, t_u⁻¹ v)`: one row of
+  `n` labels per orbit on points. `t_u⁻¹` is a path in a breadth-first
+  Schreier tree over the generators, ten random elements and their
+  inverses (shallow for hypercubes, Hamming and Johnson graphs, so
+  `of(u, v)` costs a few steps; it can be deep for groups whose random
+  elements are short words). The
+  orbits of `G_a` come from union–find on the points along every Schreier
+  generator `t_{s(x)}⁻¹ s t_x` when `|A|·|S|·n ≤ 2²⁶` and the whole work
+  estimate allows it (exact, by Schreier's lemma), otherwise along
+  `t_{g(a)}⁻¹ g` for random `g` from product replacement (an accumulator,
+  every generator but the identity in a slot of its own) until 64 in a
+  row merge nothing; missed merges only split orbitals.
+  Classes are labelled by their smallest point, so the orbitals are
+  numbered by their smallest pair, as on the pairs. The
   Lindblad generator maps invariant operators to invariant ones, so row
   `O` of the reduced map is read off at one representative pair of `O`;
   it is applied by a Taylor series in substeps of ∞-norm ½. The coined
@@ -939,7 +1502,65 @@ agree with brute force on random graphs.
   critical value `γ_c = (1/N) Σ 1/λ_k` (exactly 1/N on K_N) together with
   the measurement time.
 * Dephasing walks integrate the Lindblad equation with adaptive RK4 (step
-  doubling, Richardson extrapolation).
+  doubling, Richardson extrapolation), with dephasing, traps, losses and
+  site energies per node as diagonal factors of the coherences and
+  populations (for equal rates the arithmetic of the uniform rate, bit for
+  bit).
+* Site energies in `ContinuousWalk` are added to the sparse Hamiltonian
+  (exact zeros leave it bit-identical). The eigendecomposition is computed
+  on first use (`OnceLock`) rather than in `new`, and beyond 2048 nodes the
+  quotient path colours the nodes by their energies (the start a cell of
+  its own) before colour refinement, so energies constant on the cells of
+  the equitable partition keep the walk on the cells; with all energies
+  distinct the cell limit fails and Lanczos on the cyclic subspace takes
+  over, as without energies.
+* Transport to a trap (`walks/transport.rs`, `transport/dense.rs`,
+  `symmetric/transport.rs`; 1.63) finds `X = ∫ρ dt` and `Y = ∫tρ dt`
+  from `𝓛(X) = −ρ₀` and `𝓛(Y) = −X` without time steps.
+  *Dense* (up to 2048 nodes): a closure finds the bright space `B`, the
+  smallest space that holds the traps and the nodes with more than the
+  smallest loss `Γ₀` and is closed under `H` and the projectors of the
+  dephased nodes it overlaps (two-pass Gram–Schmidt on `H` centred and
+  scaled, since a large common energy offset, as in FMO, would make
+  bright states look dark under a relative test; with dephasing on every
+  node simply the connected components of the seeds). The uniform loss
+  `Γ₀` is a shift of `H_eff`, not a seed, or every node would be bright.
+  On `B`, `H′_B = Vᵀ(H − cI)V − i·Vᵀdiag(κ + Γ′/2 + γ/2)V −
+  (i/2)Γ₀I` has one Schur form, and `𝓛(Z) = −C` splits into a triangular
+  Sylvester equation for the coherent and decaying part and GMRES over
+  the populations of the dephased bright nodes, which dephasing feeds
+  back; when every node is dephased, the rate matrix of incoherent
+  hopping (the classical limit) preconditions it. A uniform added rate
+  `e` shifts `H′_B` by `−(ie/2)I`, so a scan reuses the Schur form. The
+  residual `𝓛(X) + ρ₀` is computed in the bright basis (entry by entry on
+  node bases, where dephasing touches only coherences, which avoids the
+  cancellation between the decay in `T` and its refeeding), and the
+  solution is refined at most twice while it is above
+  `tolerance·‖ρ₀‖`. `η + lost + dark = 1` and the last correction give
+  `error`. `dark_states` completes `V` by two-pass Gram–Schmidt over the
+  unit vectors.
+  *Orbitals* (`SymmetricOpenWalk`, `HypercubeOpenWalk`): the generator in
+  the orthonormal basis of the orbitals, `M̂ = D^{½}MD^{−½}`, with site
+  terms added to the diagonal row by row in a fixed order (so builders
+  without terms leave it bit-identical). The adjoint solve
+  `M̂†â = −F̂` (`F = 2Σ_t κ_t P_t`) gives the efficiency of every start,
+  `η = â[o_ss]`, and with losses a second one the population lost; their
+  sum is the projector onto the bright states, so the forward solve
+  starts from the start's bright part, which keeps it consistent where a
+  dark subspace makes `M̂` singular, also on signed graphs. Then
+  `M̂x̂ = −x̂₀` gives `X`, and `ητ = ⟨A, X⟩`; a second forward solve
+  `𝓛(Y) = −X` is not used, since with dark states it fails silently.
+  GMRES is right-preconditioned by one
+  banded LU of `M̂ − σI` after reverse Cuthill–McKee, with
+  `σ = max(10⁻²·hopping, 10⁻⁶‖M̂‖∞)`, refactorised at each added
+  dephasing rate, and stops on the backward error; one step of iterative
+  refinement follows for the forward solve, and for the adjoint solves
+  when every node loses population (with dark states it would add
+  components in the kernel of `M̂`). The read-outs of both directions
+  are compared in `error`. Traces propagate `[x; y]` with `y′ = x` by the
+  orbital exponential, so the sinks and the loss are read off `y`.
+  The best rate is golden-section search on the logarithm of the rate
+  after a logarithmic grid, shared by all three walks.
 * Interacting walkers (`walks/interacting.rs`) work in the occupation
   basis. Configurations of bosons and fermions are sorted site lists,
   ranked in colex order by the combinatorial number system (a boson
@@ -973,6 +1594,42 @@ agree with brute force on random graphs.
   `−γ √(n_p (n_q + 1) k_n / k_m)` (`k`: compositions per class); the
   entries are bounded before the matrix is built, by compositions over
   permutations first and by the classes once they are known.
+* On Hamming, Johnson and Kneser graphs (`walks/interacting/coordinates.rs`,
+  1.53) a node is a word (digits base `q`, or the bits of a colex-ranked
+  subset) and the start's pointwise stabiliser acts on the places. A
+  configuration is canonicalised as a matrix with the start's distinct
+  nodes as fixed top rows: each column becomes a 64-bit code of four bits
+  per row (at most twelve rows), its symbols renamed by first appearance
+  (Hamming graphs), the codes are sorted and run-length encoded, and the
+  smallest key over the particles' orders (Heap's algorithm with its
+  parity; orders that swap equal sites skipped) is the orbit's key in a
+  hash map. The number of orders reaching it times `Π runs! · Π (q − u)!`
+  is the stabiliser, so orbit sizes and the ratios `√(|O|/|O′|)` come as
+  logarithms. The orbits are found breadth-first from the start, the
+  queue worked in batches of about 2²² hops: the forms of a batch's hops
+  in parallel, merged per source orbit by target key in order of first
+  appearance (one configuration and a summed amplitude, signed by the
+  form's parity for fermions), then new orbits numbered in order;
+  neighbours are generated from the words, never from a graph.
+* On any graph (`walks/interacting/images.rs`, 1.58) a group is held by
+  generators and its exact order (the product of the basic orbits of an
+  `AutomorphismGroup`). For each group met, an orbit forest over the
+  nodes (breadth-first from the smallest node of each orbit, over the
+  generators and ten product-replacement elements, so the trees stay
+  shallow) gives each node's root and the path to it. The stabiliser of a
+  root `m` in a group `K` is built by randomised Schreier–Sims with base
+  `[m, …]`: random elements are sifted through Schreier trees (inverse
+  generators along the path), residues added to every level they fix,
+  until the basic orbits multiply to `|K|/|m^K|` (exact, since a proper
+  subgroup is at least twice smaller). Stabilisers are cached by the
+  sequence of roots in a mutex-guarded map; the trivial group is a
+  marker without tables. A minimal image for a multiset keeps branches
+  (the particles' images) that reach the smallest root, larger
+  multiplicity first, lifting the configuration with the tree's inverse
+  generators; the number of surviving branches times the last stabiliser
+  is `|Stab(c)|`, and the parity of each branch's sort order is the
+  fermionic sign. The search, batching and Hamiltonian entries are those
+  of 1.53, with `Terms::apply` of 1.29 for the hops and the potential.
 * Certificates by orbits (`InteractingWalk::certificate_by_orbits`): one
   row of transition probabilities per orbit of the automorphisms, by
   Krylov steps to 10⁻¹⁴ per unit time unless the walk was diagonalised

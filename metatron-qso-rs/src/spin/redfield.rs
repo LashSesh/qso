@@ -32,19 +32,37 @@
 //! only the part of `R` that keeps the coherence order of every isotope
 //! is kept (the secular approximation with respect to the carriers); in
 //! the laboratory frame `R` keeps the total coherence order exactly.
+//!
+//! Beyond isotropic tumbling (`motion.rs`, 1.49) the five tensors `E_μ`
+//! with one `τ_c` become *modes*: an exponential `e^{−λτ}` with a weight
+//! `w_k` per interaction, so that `(A^k : A^l) e^{−τ/τ_c}` is replaced by
+//! `Σ_modes w_k w_l e^{−λτ}`, and `𝒬_μab = Σ_k w_k Q^k,S_ab` with its own
+//! `J(ω) = λ/(λ² + ω²)` for each mode. Rotational diffusion with any
+//! tensor gives five modes (the eigentensors of the diffusion operator),
+//! model-free internal motion more with the faster rates `λ + 1/τ_e`. The
+//! fast-motion condition uses the slowest correlation time.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use num_complex::Complex64 as C64;
 
+mod motion;
+
+pub(super) use motion::InternalMotion;
+pub use motion::{Interaction, ModelFree, axial_diffusion};
+
 use super::blocks::{Eigenblock, Liouville, distinct};
 use super::krylov::{Accumulator, SparseBlock, column_ranges};
-use super::{Frame, HBAR, ONE, SpinSystem, ZERO, spin_ops};
+use super::{Frame, HBAR, Isotope, ONE, SpinSystem, ZERO, spin_ops};
 use crate::error::{QsoError, Result};
 use crate::linalg::dense::cmul;
 use crate::linalg::{CMatrix, RMatrix};
 use crate::parallel::map_tasks;
+
+/// Terms of the Redfield superoperator one task of
+/// [`RedfieldBlocks::apply_products`] applies.
+pub(super) const TERMS_PER_TASK: usize = 4;
 
 /// `μ₀/4π` (T² m³ J⁻¹, CODATA 2018).
 pub const MU0_OVER_4PI: f64 = 1.000_000_000_55e-7;
@@ -87,7 +105,7 @@ fn anisotropic(t: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 /// An orthonormal basis of traceless symmetric 3 × 3 tensors.
-fn basis() -> [[[f64; 3]; 3]; 5] {
+pub(super) fn basis() -> [[[f64; 3]; 3]; 5] {
     let (s2, s6) = (2f64.sqrt(), 6f64.sqrt());
     let mut e = [[[0.0; 3]; 3]; 5];
     e[0][0][0] = 1.0 / s2;
@@ -100,13 +118,6 @@ fn basis() -> [[[f64; 3]; 3]; 5] {
         e[2 + k][b][a] = 1.0 / s2;
     }
     e
-}
-
-/// The spin part of an interaction.
-#[derive(Clone, Copy)]
-enum Coupling {
-    Dipolar(usize, usize),
-    Shielding(usize),
 }
 
 /// The basis states ordered by their labels, each label's states
@@ -181,12 +192,16 @@ pub(super) struct RedfieldBlocks {
     terms: Vec<Term>,
     /// Column `a` of `Σ w 𝒬 Y(𝒬)` within the label of `a`, as row `a`.
     left: SparseBlock,
+    /// The same of `(Σ w 𝒬 Y(𝒬))†`, for the adjoint (built when needed).
+    left_adjoint: OnceLock<SparseBlock>,
     /// The union of the terms' patterns, for estimates.
     pattern: SparseBlock,
     /// The blocks of coherence order.
     pub liouville: Liouville,
     built: Vec<OnceLock<SparseBlock>>,
-    counts: Vec<OnceLock<usize>>,
+    /// Per block, at most how many entries it has and how many products its
+    /// columns take.
+    counts: Vec<OnceLock<(usize, usize)>>,
     rate: f64,
 }
 
@@ -272,9 +287,22 @@ impl RedfieldBlocks {
     /// Products `X_ca Z_be` the union pattern gives for the element at
     /// positions `(pa, pb)`: a bound on the entries of its column.
     fn products(&self, pa: usize, pb: usize, targets: &[Option<u32>]) -> usize {
+        self.cross_count(&self.pattern, &self.pattern, pa, pb, targets)
+    }
+
+    /// The products [`Self::cross`] takes for `X|a⟩⟨b|Z` at positions
+    /// `(pa, pb)`.
+    fn cross_count(
+        &self,
+        x: &SparseBlock,
+        z: &SparseBlock,
+        pa: usize,
+        pb: usize,
+        targets: &[Option<u32>],
+    ) -> usize {
         let g = &self.grouping;
-        let (xc, _) = self.pattern.row_parts(pa);
-        let (zc, _) = self.pattern.row_parts(pb);
+        let (xc, _) = x.row_parts(pa);
+        let (zc, _) = z.row_parts(pb);
         let mut count = 0;
         let mut i = 0;
         while i < xc.len() {
@@ -296,29 +324,250 @@ impl RedfieldBlocks {
 
     /// At most how many entries block `k` has (without building it).
     pub fn count(&self, k: usize) -> usize {
-        *self.counts[k].get_or_init(|| self.bound(k))
+        self.counts[k].get_or_init(|| self.bound(k)).0
     }
 
-    fn bound(&self, k: usize) -> usize {
+    /// The products of applying block `k` from the terms without storing
+    /// it ([`RedfieldBlocks::apply_products`]), with the scratch it clears.
+    pub fn products_of(&self, k: usize) -> usize {
+        self.counts[k].get_or_init(|| self.bound(k)).1
+    }
+
+    fn bound(&self, k: usize) -> (usize, usize) {
         let g = &self.grouping;
         let elements = &self.liouville.blocks[k].1;
         let n = elements.len();
         let targets = self.targets(k);
         let chunk = 1024;
-        map_tasks(n.div_ceil(chunk), |c| {
+        let count = map_tasks(n.div_ceil(chunk), |c| {
             (c * chunk..((c + 1) * chunk).min(n))
                 .map(|j| {
                     let (a, b) = elements[j];
                     let (pa, pb) = (g.rank[a] as usize, g.rank[b] as usize);
-                    let total = self.left.row_parts(pa).0.len()
-                        + self.left.row_parts(pb).0.len()
-                        + self.products(pa, pb, &targets);
-                    total.min(n)
+                    let left = self.left.row_parts(pa).0.len() + self.left.row_parts(pb).0.len();
+                    let entries = left + self.products(pa, pb, &targets);
+                    // `X Y` and `X† Y` of every term take a row of Y per
+                    // element.
+                    let rows: usize = self
+                        .terms
+                        .iter()
+                        .map(|t| t.y.row_parts(pb).0.len() + t.y.row_parts(pa).0.len())
+                        .sum();
+                    (entries.min(n), left + rows)
                 })
-                .sum::<usize>()
+                .fold((0, 0), |(a, b), (x, y)| (a + x, b + y))
         })
         .into_iter()
-        .sum()
+        .fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
+        // `𝒬 (X Y)` and `𝒬 (X† Y)`: each row of 𝒬 on a row of the block
+        // meets the span of its target label.
+        let mut rows = vec![false; g.order.len()];
+        let mut columns = vec![false; g.order.len()];
+        for &(a, b) in elements {
+            rows[g.rank[a] as usize] = true;
+            columns[g.rank[b] as usize] = true;
+        }
+        let mut sources = vec![None; targets.len()];
+        for (l, t) in targets.iter().enumerate() {
+            if let Some(t) = t {
+                sources[*t as usize] = Some(l as u32);
+            }
+        }
+        let width = |labels: &[Option<u32>], p: u32| {
+            labels[g.label[p as usize] as usize]
+                .map_or(0, |t| g.starts[t as usize + 1] - g.starts[t as usize])
+        };
+        let mut pairs = 0usize;
+        for t in &self.terms {
+            for (m, (&r, &c)) in rows.iter().zip(&columns).enumerate() {
+                let (qc, _) = t.q.row_parts(m);
+                if r {
+                    pairs += qc.iter().map(|&p| width(&targets, p)).sum::<usize>();
+                }
+                if c {
+                    pairs += qc.iter().map(|&p| width(&sources, p)).sum::<usize>();
+                }
+            }
+        }
+        // The scratch every application clears: the indices (d²) and two
+        // products per term (2·d² each), at about a quarter of a product
+        // an entry.
+        let d = g.order.len();
+        let scratch = (2 + 4 * self.terms.len()) * d * d / 4;
+        (count.0, count.1 + pairs + scratch)
+    }
+
+    /// Bytes [`RedfieldBlocks::apply_products`] holds for a block of `n`
+    /// elements: the indices, one vector of the block per group of terms,
+    /// and two products of `d²` per running task.
+    pub fn apply_bytes(&self, n: usize) -> f64 {
+        let d = self.grouping.order.len() as f64;
+        let groups = 1 + self.terms.len().div_ceil(TERMS_PER_TASK);
+        8.0 * d * d
+            + 16.0 * groups as f64 * n as f64
+            + crate::parallel::threads() as f64 * 32.0 * d * d
+    }
+
+    /// `out[i] += scale · R(x)` (with `adjoint`, `R†(x)`: the left products
+    /// adjoint, the rest self-adjoint) on block `k`: `x` the values of its
+    /// elements (in its order), `position[j]` where element `j` of the block
+    /// lies in `out`, applied from the terms by operator products without storing
+    /// the block: `Σ w 𝒬Y X + X (Σ w 𝒬Y)† − Σ_t w_t (𝒬 X Y + Y X 𝒬)` on the
+    /// `d × d` matrix `X` of the block, each `𝒬 X Y` as `𝒬 (X Y)` with the
+    /// product `X Y` shared by the entries it feeds, read back on the
+    /// block. The terms run in parallel.
+    pub fn apply_products(
+        &self,
+        k: usize,
+        x: &[C64],
+        scale: C64,
+        position: &[u32],
+        adjoint: bool,
+        out: &mut [C64],
+    ) {
+        let left = if adjoint {
+            self.left_adjoint.get_or_init(|| self.left.adjoint())
+        } else {
+            &self.left
+        };
+        let g = &self.grouping;
+        let d = g.order.len();
+        let elements = &self.liouville.blocks[k].1;
+        let n = elements.len();
+        if x.iter().all(|z| *z == ZERO) {
+            return;
+        }
+        let targets = self.targets(k);
+        // The index of every entry of the block in the positions of the
+        // grouping, and of its transpose (u32::MAX: not in it).
+        let mut index = vec![u32::MAX; d * d];
+        let mut transposed = vec![u32::MAX; d * d];
+        for (j, &(a, b)) in elements.iter().enumerate() {
+            let (pa, pb) = (g.rank[a] as usize, g.rank[b] as usize);
+            index[pa * d + pb] = j as u32;
+            transposed[pb * d + pa] = j as u32;
+        }
+        // The columns a row of the block reaches (its target label), and
+        // the rows a column reaches (the label the order leads back to).
+        let sources: Vec<Option<u32>> = {
+            let mut back = vec![None; targets.len()];
+            for (l, t) in targets.iter().enumerate() {
+                if let Some(t) = t {
+                    back[*t as usize] = Some(l as u32);
+                }
+            }
+            back
+        };
+        let span = |labels: &[Option<u32>], p: usize| -> Option<(usize, usize)> {
+            labels[g.label[p] as usize].map(|t| (g.starts[t as usize], g.starts[t as usize + 1]))
+        };
+        // `acc[idx(c, e)] += f · Σ_m A_cm Z_me` with `A_cm = conj(A_mc)`
+        // (A Hermitian, by rows), for the rows `m` of `z` that are not
+        // empty, `e` within the span of `c`.
+        let pair = |a: &SparseBlock,
+                    z: &[C64],
+                    live: &[bool],
+                    idx: &[u32],
+                    labels: &[Option<u32>],
+                    f: C64,
+                    conj: bool,
+                    acc: &mut [C64]| {
+            for pm in 0..d {
+                if !live[pm] {
+                    continue;
+                }
+                let zrow = &z[pm * d..(pm + 1) * d];
+                for (pc, v) in a.row(pm) {
+                    let Some((lo, hi)) = span(labels, pc) else {
+                        continue;
+                    };
+                    let w = v.conj();
+                    let at = &idx[pc * d + lo..pc * d + hi];
+                    for (i, zv) in at.iter().zip(&zrow[lo..hi]) {
+                        if *i != u32::MAX {
+                            let p = w * zv;
+                            acc[*i as usize] += f * if conj { p.conj() } else { p };
+                        }
+                    }
+                }
+            }
+        };
+        // `X B` for a Hermitian `B` by rows, and its rows that are not
+        // empty; with `adjoint`, `X† B`.
+        let times = |b: &SparseBlock, adjoint: bool| -> (Vec<C64>, Vec<bool>) {
+            let mut z = vec![ZERO; d * d];
+            let mut live = vec![false; d];
+            for (j, &(a, bb)) in elements.iter().enumerate() {
+                let v = x[j];
+                if v == ZERO {
+                    continue;
+                }
+                let (pa, pb) = (g.rank[a] as usize, g.rank[bb] as usize);
+                let (row, mid, v) = if adjoint {
+                    (pb, pa, v.conj())
+                } else {
+                    (pa, pb, v)
+                };
+                live[row] = true;
+                let zrow = &mut z[row * d..(row + 1) * d];
+                for (pe, w) in b.row(mid) {
+                    zrow[pe] += v * w;
+                }
+            }
+            (z, live)
+        };
+        // The left products, then the terms in fixed groups of
+        // `TERMS_PER_TASK` (one vector of the block per group, the same
+        // groups whatever the threads, so the sums are reproducible).
+        let groups = 1 + self.terms.len().div_ceil(TERMS_PER_TASK);
+        let parts: Vec<Vec<C64>> = map_tasks(groups, |group| {
+            let mut acc = vec![ZERO; n];
+            if group == 0 {
+                // Σ w 𝒬Y X + X (Σ w 𝒬Y)†: the left products within labels,
+                // `left.row(pa)` holding `(𝒬Y)_ca`.
+                for (j, &(a, b)) in elements.iter().enumerate() {
+                    let v = x[j];
+                    if v == ZERO {
+                        continue;
+                    }
+                    let (pa, pb) = (g.rank[a] as usize, g.rank[b] as usize);
+                    for (pc, w) in left.row(pa) {
+                        let i = index[pc * d + pb];
+                        if i != u32::MAX {
+                            acc[i as usize] += w * v;
+                        }
+                    }
+                    for (pe, w) in left.row(pb) {
+                        let i = index[pa * d + pe];
+                        if i != u32::MAX {
+                            acc[i as usize] += w.conj() * v;
+                        }
+                    }
+                }
+                return acc;
+            }
+            let first = (group - 1) * TERMS_PER_TASK;
+            for term in &self.terms[first..(first + TERMS_PER_TASK).min(self.terms.len())] {
+                let f = C64::new(-term.w, 0.0);
+                // 𝒬 X Y = 𝒬 (X Y), read on the block.
+                {
+                    let (z, live) = times(&term.y, false);
+                    pair(&term.q, &z, &live, &index, &targets, f, false, &mut acc);
+                }
+                // Y X 𝒬 = (𝒬 X† Y)†: entry (c, e) is conj((𝒬 X† Y)_ec), read
+                // on the transposed block.
+                let (z, live) = times(&term.y, true);
+                pair(&term.q, &z, &live, &transposed, &sources, f, true, &mut acc);
+            }
+            acc
+        });
+        for part in parts {
+            for (j, v) in part.into_iter().enumerate() {
+                if v != ZERO {
+                    out[position[j] as usize] += v * scale;
+                }
+            }
+        }
     }
 
     /// Block `k` as a sparse matrix (columns in parallel).
@@ -474,6 +723,111 @@ fn spectral(x: &SparseBlock, eigen: &[Eigenblock], grouping: &Grouping, tau: f64
     SparseBlock::from_triplets(d, parts.into_iter().flatten().collect())
 }
 
+/// `∂Y(X)/∂B` of [`spectral`] for the field derivative `H_Z` of the
+/// laboratory `H₀` (`hz[k]`: its block in the eigenbasis of eigenblock
+/// `k`), from the resolvent: `Y = λ(λ² + L²)⁻¹X` with `L = [H₀, ·]`, so
+/// `∂Y = −(λ² + L²)⁻¹(L L' + L' L) Y` with `L' = [H_Z, ·]`. In the
+/// eigenbasis `L` is `ω∘` and `L'` the commutator with `H̃_Z`, which keeps
+/// the labels: no derivative of the eigenvectors, and defined at
+/// degeneracies and crossings.
+fn spectral_derivative(
+    x: &SparseBlock,
+    eigen: &[Eigenblock],
+    hz: &[CMatrix],
+    grouping: &Grouping,
+    tau: f64,
+) -> SparseBlock {
+    let d = x.n;
+    let mut home = vec![(0u32, 0u32); d];
+    for (k, block) in eigen.iter().enumerate() {
+        for (i, &s) in block.states.iter().enumerate() {
+            home[s] = (k as u32, i as u32);
+        }
+    }
+    let lambda = 1.0 / tau;
+    let parts: Vec<Vec<(u32, u32, C64)>> = map_tasks(eigen.len(), |ka| {
+        let a = &eigen[ka];
+        let mut subs: BTreeMap<u32, CMatrix> = BTreeMap::new();
+        for (i, &s) in a.states.iter().enumerate() {
+            for (pc, v) in x.row(grouping.rank[s] as usize) {
+                let (kb, j) = home[grouping.order[pc]];
+                subs.entry(kb).or_insert_with(|| {
+                    CMatrix::zeros(a.states.len(), eigen[kb as usize].states.len())
+                })[(i, j as usize)] = v;
+            }
+        }
+        let mut out = Vec::new();
+        for (kb, sub) in subs {
+            let b = &eigen[kb as usize];
+            let t = cmul(&cmul(&a.vectors.adjoint(), &sub), &b.vectors);
+            let (m, n) = (a.values.len(), b.values.len());
+            let omega = CMatrix::from_fn(m, n, |r, c| {
+                C64::new((a.shift - b.shift) + a.values[r] - b.values[c], 0.0)
+            });
+            // Ỹ = J∘X̃, then P = ω∘(L'Ỹ) + L'(ω∘Ỹ), ∂Ỹ = −G∘P.
+            let y = CMatrix::from_fn(m, n, |r, c| {
+                let w = omega[(r, c)].re;
+                t[(r, c)] * (lambda / (lambda * lambda + w * w))
+            });
+            let commutator = |z: &CMatrix| cmul(&hz[ka], z) - cmul(z, &hz[kb as usize]);
+            let wy = omega.component_mul(&y);
+            let p = omega.component_mul(&commutator(&y)) + commutator(&wy);
+            let dy = CMatrix::from_fn(m, n, |r, c| {
+                let w = omega[(r, c)].re;
+                -p[(r, c)] / (lambda * lambda + w * w)
+            });
+            let back = cmul(&cmul(&a.vectors, &dy), &b.vectors.adjoint());
+            let floor = 1e-15 * back.iter().fold(0.0f64, |m, z| m.max(z.norm()));
+            for (r, &s) in a.states.iter().enumerate() {
+                for (c, &e) in b.states.iter().enumerate() {
+                    let v = back[(r, c)];
+                    if v.norm() > floor {
+                        out.push((grouping.rank[s], grouping.rank[e], v));
+                    }
+                }
+            }
+        }
+        out
+    });
+    SparseBlock::from_triplets(d, parts.into_iter().flatten().collect())
+}
+
+/// Redfield theory needs fast motion: `|H₁| τ ≪ 1` for the slowest
+/// correlation time `τ`.
+fn check_narrowing(
+    interactions: &[([[f64; 3]; 3], Interaction)],
+    modes: &[motion::Mode],
+) -> Result<()> {
+    let strength = interactions
+        .iter()
+        .map(|(a, _)| a.iter().flatten().map(|x| x * x).sum::<f64>().sqrt())
+        .fold(0.0, f64::max);
+    let tau = modes.iter().map(|m| 1.0 / m.rate).fold(0.0, f64::max);
+    let narrowing = strength * tau;
+    if narrowing.is_nan() || narrowing > MAX_NARROWING {
+        return Err(QsoError::invalid(
+            "redfield",
+            format!(
+                "an interaction of {strength:.3e} rad/s with a correlation time of {tau:e} s \
+                 is outside Redfield theory, which needs |H₁|·τ_c ≪ 1 (here \
+                 {narrowing:.3e})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `A + B` of two sparse matrices of one size.
+fn add_blocks(a: &SparseBlock, b: &SparseBlock) -> SparseBlock {
+    let mut triplets = Vec::with_capacity(a.nnz() + b.nnz());
+    for m in [a, b] {
+        for r in 0..m.n {
+            triplets.extend(m.row(r).map(|(c, v)| (r as u32, c as u32, v)));
+        }
+    }
+    SparseBlock::from_triplets(a.n, triplets)
+}
+
 /// Column `a` of `Σ w 𝒬 Y(𝒬)` within the label of `a` (the part a
 /// column of a block can reach), as row `a`: `(𝒬Y)_ca = Σ_m conj(𝒬_mc
 /// Y_am)`.
@@ -512,6 +866,55 @@ fn left_products(terms: &[Term], g: &Grouping) -> SparseBlock {
     SparseBlock::from_rows(d, rows)
 }
 
+/// The Redfield blocks from their terms: the left products, the pattern,
+/// the rate bound and the (unbuilt) blocks of coherence order.
+fn assemble(grouping: Grouping, terms: Vec<Term>, labels: &[Vec<i32>]) -> Result<RedfieldBlocks> {
+    let d = grouping.order.len();
+    let left = left_products(&terms, &grouping);
+    let finite = |m: &SparseBlock| {
+        (0..m.n).all(|r| m.row(r).all(|(_, v)| v.re.is_finite() && v.im.is_finite()))
+    };
+    if !(finite(&left) && terms.iter().all(|t| finite(&t.q) && finite(&t.y))) {
+        return Err(QsoError::invalid(
+            "redfield",
+            "the Redfield superoperator is not finite",
+        ));
+    }
+    let mut triplets = Vec::new();
+    for t in &terms {
+        for m in [&t.q, &t.y] {
+            for r in 0..d {
+                triplets.extend(m.row(r).map(|(c, _)| (r as u32, c as u32, ONE)));
+            }
+        }
+    }
+    let pattern = SparseBlock::from_triplets(d, triplets);
+    // Σ_ce |R_ce,ab| ≤ |𝒬Y col a| + |𝒬Y col b| + Σ w (‖𝒬‖‖Y‖ + ‖Y‖‖𝒬‖).
+    let rate = 2.0 * left.norm_inf()
+        + terms
+            .iter()
+            .map(|t| 2.0 * t.w * t.q.norm_inf() * t.y.norm_inf())
+            .sum::<f64>();
+    let liouville = Liouville::new(labels, None);
+    let built = (0..liouville.blocks.len())
+        .map(|_| OnceLock::new())
+        .collect();
+    let counts = (0..liouville.blocks.len())
+        .map(|_| OnceLock::new())
+        .collect();
+    Ok(RedfieldBlocks {
+        grouping,
+        terms,
+        left,
+        left_adjoint: OnceLock::new(),
+        pattern,
+        liouville,
+        built,
+        counts,
+        rate,
+    })
+}
+
 impl SpinSystem {
     /// Set the position (Å) of spin `i`, for dipolar relaxation.
     pub fn set_position(&mut self, i: usize, position: [f64; 3]) -> Result<&mut Self> {
@@ -539,7 +942,8 @@ impl SpinSystem {
     }
 
     /// The same system tumbling isotropically with correlation time
-    /// `τ_c` (s), or without Redfield relaxation (`None`).
+    /// `τ_c` (s), which replaces a diffusion tensor; `None` removes the
+    /// correlation time (a diffusion tensor, if set, stays).
     pub fn with_correlation_time(mut self, tau_c: Option<f64>) -> Result<Self> {
         if let Some(t) = tau_c
             && !(t.is_finite() && t > 0.0)
@@ -548,6 +952,9 @@ impl SpinSystem {
                 "correlation_time",
                 "the correlation time must be finite and positive",
             ));
+        }
+        if tau_c.is_some() {
+            self.diffusion = None;
         }
         self.correlation_time = tau_c;
         Ok(self)
@@ -580,12 +987,19 @@ impl SpinSystem {
     }
 
     pub(super) fn validate_motion(&self) -> Result<()> {
+        self.validate_internal_motions()?;
         if let Some(t) = self.correlation_time
             && !(t.is_finite() && t > 0.0)
         {
             return Err(QsoError::invalid(
                 "correlation_time",
                 "the correlation time must be finite and positive",
+            ));
+        }
+        if self.has_motion() && self.spins.iter().any(|s| s.isotope == Isotope::Electron) {
+            return Err(QsoError::invalid(
+                "correlation_time",
+                "Redfield relaxation of electron spins is not modelled; give their T₁ and T₂",
             ));
         }
         for (i, s) in self.spins.iter().enumerate() {
@@ -613,7 +1027,7 @@ impl SpinSystem {
     }
 
     /// The interactions that relax, with their spatial tensors (rad/s).
-    fn interactions(&self, b: f64) -> Vec<([[f64; 3]; 3], Coupling)> {
+    fn interactions(&self, b: f64) -> Vec<([[f64; 3]; 3], Interaction)> {
         let mut out = Vec::new();
         let n = self.spins.len();
         for i in 0..n {
@@ -629,14 +1043,14 @@ impl SpinSystem {
                             *v = coupling * (delta - 3.0 * u[x] * u[y]);
                         }
                     }
-                    out.push((a, Coupling::Dipolar(i, j)));
+                    out.push((a, Interaction::Dipolar(i, j)));
                 }
             }
             if let Some(t) = self.spins[i].csa {
                 let w = self.spins[i].isotope.gamma() * b * 1e-6;
                 let a = anisotropic(&t).map(|row| row.map(|x| x * w));
                 if a.iter().flatten().any(|x| *x != 0.0) {
-                    out.push((a, Coupling::Shielding(i)));
+                    out.push((a, Interaction::Shielding(i)));
                 }
             }
         }
@@ -645,14 +1059,14 @@ impl SpinSystem {
 
     /// Whether Redfield relaxation is on and has an interaction.
     pub(super) fn redfield_active(&self) -> bool {
-        self.correlation_time.is_some() && !self.interactions(1.0).is_empty()
+        self.has_motion() && !self.interactions(1.0).is_empty()
     }
 
     /// The six components `𝒬^S_xy` (`xx, yy, zz, xy, xz, yz`) of an
     /// interaction's spin tensor, on the spins it acts on (the first the
     /// most significant): `(I_x I_y + I_y I_x)/2 − δ_xy I·I/3` for a dipolar
     /// pair, `(I_x δ_yz + I_y δ_xz)/2 − δ_xy I_z/3` for a shielding.
-    fn local_tensor(&self, c: Coupling) -> (Vec<usize>, Vec<CMatrix>) {
+    fn local_tensor(&self, c: Interaction) -> (Vec<usize>, Vec<CMatrix>) {
         let pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
         let ops = |i: usize| {
             let [iz, _, _, ix, iy] = spin_ops(self.spins[i].isotope.levels());
@@ -661,7 +1075,7 @@ impl SpinSystem {
         let half = C64::new(0.5, 0.0);
         let third = C64::new(1.0 / 3.0, 0.0);
         match c {
-            Coupling::Dipolar(i, j) => {
+            Interaction::Dipolar(i, j) => {
                 let (a, b) = (ops(i), ops(j));
                 let product = |x: usize, y: usize| a[x].kronecker(&b[y]);
                 let dot = product(0, 0) + product(1, 1) + product(2, 2);
@@ -677,7 +1091,7 @@ impl SpinSystem {
                     .collect();
                 (vec![i, j], tensor)
             }
-            Coupling::Shielding(i) => {
+            Interaction::Shielding(i) => {
                 let a = ops(i);
                 let n = a[0].nrows();
                 let tensor = pairs
@@ -743,32 +1157,22 @@ impl SpinSystem {
     /// and [`super::MAX_RELAXATION_WORK`]; the blocks themselves are built
     /// where they are used.
     pub(super) fn redfield(&self, b: f64) -> Result<Option<RedfieldBlocks>> {
-        let Some(tau) = self.correlation_time else {
+        if !self.has_motion() {
             return Ok(None);
-        };
+        }
         let interactions = self.interactions(b);
         if interactions.is_empty() {
             return Ok(None);
         }
-        // Redfield theory needs fast motion: |H₁| τ_c ≪ 1.
-        let strength = interactions
-            .iter()
-            .map(|(a, _)| a.iter().flatten().map(|x| x * x).sum::<f64>().sqrt())
-            .fold(0.0, f64::max);
-        let narrowing = strength * tau;
-        if narrowing.is_nan() || narrowing > MAX_NARROWING {
-            return Err(QsoError::invalid(
-                "redfield",
-                format!(
-                    "an interaction of {strength:.3e} rad/s with τ_c = {tau:e} s is outside \
-                     Redfield theory, which needs |H₁|·τ_c ≪ 1 (here {narrowing:.3e})"
-                ),
-            ));
+        let modes = self.modes(&interactions);
+        check_narrowing(&interactions, &modes)?;
+        if modes.is_empty() {
+            return Ok(None);
         }
         let labels = self.labels();
         let mut lab = self.clone();
         lab.frame = Frame::Laboratory;
-        let (work, memory) = redfield_cost(&lab.labels(), &labels, interactions.len());
+        let (work, memory) = redfield_cost(&lab.labels(), &labels, interactions.len(), modes.len());
         if work > super::MAX_RELAXATION_WORK || memory > super::MAX_RELAXATION_MEMORY {
             return Err(QsoError::invalid(
                 "redfield",
@@ -790,23 +1194,14 @@ impl SpinSystem {
             .map(|&(_, c)| self.local_tensor(c))
             .collect();
         let pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
-        // Terms (𝒬, Y(𝒬), weight).
+        // Terms (𝒬, Y(𝒬), weight), six for each mode.
         let mut terms = Vec::new();
-        for basis_tensor in &basis() {
-            let alpha: Vec<f64> = interactions
-                .iter()
-                .map(|(a, _)| {
-                    (0..3)
-                        .map(|x| (0..3).map(|y| a[x][y] * basis_tensor[x][y]).sum::<f64>())
-                        .sum()
-                })
-                .collect();
-            if alpha.iter().all(|x| *x == 0.0) {
-                continue;
-            }
+        for mode in &modes {
+            let alpha = &mode.weights;
+            let tau = 1.0 / mode.rate;
             for (p, &(x, y)) in pairs.iter().enumerate() {
                 let mut triplets = Vec::new();
-                for ((spins, local), &weight) in locals.iter().zip(&alpha) {
+                for ((spins, local), &weight) in locals.iter().zip(alpha) {
                     if weight != 0.0 {
                         for (r, c, v) in self.embed_local(spins, &local[p]) {
                             triplets.push((grouping.rank[r], grouping.rank[c], v * weight));
@@ -826,63 +1221,156 @@ impl SpinSystem {
                 });
             }
         }
-        let left = left_products(&terms, &grouping);
-        let finite = |m: &SparseBlock| {
-            (0..m.n).all(|r| m.row(r).all(|(_, v)| v.re.is_finite() && v.im.is_finite()))
-        };
-        if !(finite(&left) && terms.iter().all(|t| finite(&t.q) && finite(&t.y))) {
-            return Err(QsoError::invalid(
-                "redfield",
-                "the Redfield superoperator is not finite",
-            ));
+        assemble(grouping, terms, &labels).map(Some)
+    }
+
+    /// The Redfield superoperator at field `b` and its derivative with
+    /// respect to the field, both as terms (for application without
+    /// storing them): the operators `𝒬(B) = 𝒬_D + B·𝒬_C` are affine (the
+    /// dipolar part fixed, the shielding's `∝ B`), so
+    /// `R'(B) = R[𝒬_C, Y(𝒬)] + R[𝒬, Y'(𝒬)]` with
+    /// `Y'(𝒬) = Y(𝒬_C) + (∂_B Y)(𝒬)` (see [`spectral_derivative`]), each a
+    /// set of terms `w·(A B X + X B A − A X B − B X A)`. `None` without
+    /// Redfield relaxation.
+    pub(super) fn redfield_field(
+        &self,
+        b: f64,
+    ) -> Result<Option<(RedfieldBlocks, RedfieldBlocks)>> {
+        if !self.has_motion() {
+            return Ok(None);
         }
-        let mut triplets = Vec::new();
-        for t in &terms {
-            for m in [&t.q, &t.y] {
-                for r in 0..d {
-                    triplets.extend(m.row(r).map(|(c, _)| (r as u32, c as u32, ONE)));
+        // The interactions per unit field, so that the modes and their
+        // weights are those of every field (the shielding's ∝ B).
+        let unit = self.interactions(1.0);
+        if unit.is_empty() {
+            return Ok(None);
+        }
+        let modes = self.modes(&unit);
+        // Redfield theory at this field, as `redfield` checks it.
+        let here = self.interactions(b);
+        check_narrowing(&here, &self.modes(&here))?;
+        // The build, refused beyond the limits before anything is built:
+        // R' holds twice the terms of R, and ∂Y costs about twice Y.
+        {
+            let mut lab = self.clone();
+            lab.frame = Frame::Laboratory;
+            let (work, memory) =
+                redfield_cost(&lab.labels(), &self.labels(), unit.len(), modes.len());
+            let (work, memory) = (4.0 * work, 3.0 * memory);
+            if work > super::MAX_RELAXATION_WORK || memory > super::MAX_RELAXATION_MEMORY {
+                return Err(QsoError::invalid(
+                    "redfield",
+                    format!(
+                        "the Redfield superoperator and its field derivative at dimension {} \
+                         need about {work:.1e} operations and {:.1} GB to build (limits \
+                         {:.1e} and {:.1} GB)",
+                        self.dimension(),
+                        memory / 1e9,
+                        super::MAX_RELAXATION_WORK,
+                        super::MAX_RELAXATION_MEMORY / 1e9
+                    ),
+                ));
+            }
+        }
+        if modes.is_empty() {
+            return Ok(None);
+        }
+        let labels = self.labels();
+        let mut lab = self.clone();
+        lab.frame = Frame::Laboratory;
+        let d = self.dimension();
+        let h = lab.hamiltonian_at(b);
+        let eigen = lab.eigenblocks(&h);
+        let hz_full = lab.hamiltonian_at(1.0) - lab.hamiltonian_at(0.0);
+        let hz: Vec<CMatrix> = eigen
+            .iter()
+            .map(|e| {
+                let sub = CMatrix::from_fn(e.states.len(), e.states.len(), |r, c| {
+                    hz_full[(e.states[r], e.states[c])]
+                });
+                cmul(&cmul(&e.vectors.adjoint(), &sub), &e.vectors)
+            })
+            .collect();
+        let grouping = Grouping::new(&labels);
+        let locals: Vec<(Vec<usize>, Vec<CMatrix>)> =
+            unit.iter().map(|&(_, c)| self.local_tensor(c)).collect();
+        let shielding: Vec<bool> = unit
+            .iter()
+            .map(|(_, c)| matches!(c, Interaction::Shielding(_)))
+            .collect();
+        let pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+        let build = |weights: &[f64], p: usize, only_shielding: bool, field: f64| {
+            let mut triplets = Vec::new();
+            for (((spins, local), &weight), &csa) in locals.iter().zip(weights).zip(&shielding) {
+                if weight == 0.0 || (only_shielding && !csa) {
+                    continue;
+                }
+                let scale = if csa { field } else { 1.0 };
+                if scale == 0.0 {
+                    continue;
+                }
+                for (r, c, v) in self.embed_local(spins, &local[p]) {
+                    triplets.push((grouping.rank[r], grouping.rank[c], v * weight * scale));
+                }
+            }
+            SparseBlock::from_triplets(d, triplets)
+        };
+        let mut terms = Vec::new();
+        let mut derivative = Vec::new();
+        for mode in &modes {
+            let tau = 1.0 / mode.rate;
+            for (p, &(x, y)) in pairs.iter().enumerate() {
+                let weight = if x == y { 1.0 } else { 2.0 } / 5.0;
+                let q = build(&mode.weights, p, false, b);
+                let qc = build(&mode.weights, p, true, 1.0);
+                let yq = spectral(&q, &eigen, &grouping, tau);
+                if qc.nnz() > 0 {
+                    derivative.push(Term {
+                        q: qc.clone(),
+                        y: yq.clone(),
+                        w: weight,
+                    });
+                }
+                if q.nnz() > 0 {
+                    let mut dy = spectral_derivative(&q, &eigen, &hz, &grouping, tau);
+                    if qc.nnz() > 0 {
+                        let yc = spectral(&qc, &eigen, &grouping, tau);
+                        dy = add_blocks(&dy, &yc);
+                    }
+                    derivative.push(Term {
+                        q: q.clone(),
+                        y: dy,
+                        w: weight,
+                    });
+                    terms.push(Term {
+                        q,
+                        y: yq,
+                        w: weight,
+                    });
                 }
             }
         }
-        let pattern = SparseBlock::from_triplets(d, triplets);
-        // Σ_ce |R_ce,ab| ≤ |𝒬Y col a| + |𝒬Y col b| + Σ w (‖𝒬‖‖Y‖ + ‖Y‖‖𝒬‖).
-        let rate = 2.0 * left.norm_inf()
-            + terms
-                .iter()
-                .map(|t| 2.0 * t.w * t.q.norm_inf() * t.y.norm_inf())
-                .sum::<f64>();
-        let liouville = Liouville::new(&labels, None);
-        let built = (0..liouville.blocks.len())
-            .map(|_| OnceLock::new())
-            .collect();
-        let counts = (0..liouville.blocks.len())
-            .map(|_| OnceLock::new())
-            .collect();
-        Ok(Some(RedfieldBlocks {
-            grouping,
-            terms,
-            left,
-            pattern,
-            liouville,
-            built,
-            counts,
-            rate,
-        }))
+        let grouping_d = Grouping::new(&labels);
+        Ok(Some((
+            assemble(grouping, terms, &labels)?,
+            assemble(grouping_d, derivative, &labels)?,
+        )))
     }
 
     /// Whether the Redfield relaxation is unchanged by the spin
     /// permutation `p`: it maps the relaxing interactions onto each other
-    /// and keeps the contractions `A^k : A^l` of their tensors, on which
-    /// alone isotropic tumbling makes the relaxation depend (to 10⁻⁹ of the
-    /// largest).
+    /// and keeps, for every rate of the modes, `Σ w_k w_l` over the modes of
+    /// that rate (to 10⁻⁹ of the largest), on which alone the relaxation
+    /// depends. For isotropic tumbling of a rigid molecule these are the
+    /// contractions `A^k : A^l`.
     pub(super) fn redfield_invariant(&self, p: &[usize]) -> bool {
-        if self.correlation_time.is_none() {
+        if !self.has_motion() {
             return true;
         }
         let interactions = self.interactions(1.0);
-        let key = |c: Coupling| match c {
-            Coupling::Dipolar(i, j) => (i.min(j), i.max(j), false),
-            Coupling::Shielding(i) => (i, i, true),
+        let key = |c: Interaction| match c {
+            Interaction::Dipolar(i, j) => (i.min(j), i.max(j), false),
+            Interaction::Shielding(i) => (i, i, true),
         };
         let index: BTreeMap<(usize, usize, bool), usize> = interactions
             .iter()
@@ -893,8 +1381,8 @@ impl SpinSystem {
             .iter()
             .map(|&(_, c)| {
                 let moved = match c {
-                    Coupling::Dipolar(i, j) => Coupling::Dipolar(p[i], p[j]),
-                    Coupling::Shielding(i) => Coupling::Shielding(p[i]),
+                    Interaction::Dipolar(i, j) => Interaction::Dipolar(p[i], p[j]),
+                    Interaction::Shielding(i) => Interaction::Shielding(p[i]),
                 };
                 index.get(&key(moved)).copied()
             })
@@ -902,16 +1390,31 @@ impl SpinSystem {
         let Some(image) = image else {
             return false;
         };
-        let gram = |k: usize, l: usize| -> f64 {
-            let (a, b) = (&interactions[k].0, &interactions[l].0);
-            (0..3)
-                .map(|x| (0..3).map(|y| a[x][y] * b[x][y]).sum::<f64>())
-                .sum()
-        };
+        // The modes grouped by rate (to 10⁻⁹ relative, the tolerance of the
+        // comparison: within a near-degenerate pair the eigentensors are
+        // ill-conditioned, their sum is not).
+        let mut modes = self.modes(&interactions);
+        modes.sort_by(|a, b| a.rate.total_cmp(&b.rate));
+        let mut groups: Vec<Vec<&motion::Mode>> = Vec::new();
+        for m in &modes {
+            match groups.last_mut() {
+                Some(g) if (m.rate - g[0].rate).abs() <= 1e-9 * m.rate => g.push(m),
+                _ => groups.push(vec![m]),
+            }
+        }
         let n = interactions.len();
-        let largest = (0..n).map(|k| gram(k, k)).fold(0.0, f64::max);
-        (0..n).all(|k| {
-            (0..n).all(|l| (gram(image[k], image[l]) - gram(k, l)).abs() <= 1e-9 * largest)
+        let gram = |g: &[&motion::Mode], k: usize, l: usize| -> f64 {
+            g.iter().map(|m| m.weights[k] * m.weights[l]).sum()
+        };
+        let largest = groups
+            .iter()
+            .flat_map(|g| (0..n).map(move |k| gram(g, k, k)))
+            .fold(0.0, f64::max);
+        groups.iter().all(|g| {
+            (0..n).all(|k| {
+                (0..n)
+                    .all(|l| (gram(g, image[k], image[l]) - gram(g, k, l)).abs() <= 1e-9 * largest)
+            })
         })
     }
 
@@ -950,11 +1453,16 @@ impl SpinSystem {
     }
 }
 
-/// Estimated operations and bytes of building the Redfield terms: 30
-/// operators, their spectral images (at most the pairs of laboratory
+/// Estimated operations and bytes of building the Redfield terms: six
+/// operators per mode, their spectral images (at most the pairs of laboratory
 /// blocks whose `2M` differ by up to 4), their union, the left products,
 /// the laboratory Hamiltonian's eigenvectors and the index of the blocks.
-fn redfield_cost(lab: &[Vec<i32>], labels: &[Vec<i32>], interactions: usize) -> (f64, f64) {
+fn redfield_cost(
+    lab: &[Vec<i32>],
+    labels: &[Vec<i32>],
+    interactions: usize,
+    modes: usize,
+) -> (f64, f64) {
     let d = labels.len() as f64;
     let mut sizes: BTreeMap<i32, f64> = BTreeMap::new();
     for l in lab {
@@ -971,7 +1479,7 @@ fn redfield_cost(lab: &[Vec<i32>], labels: &[Vec<i32>], interactions: usize) -> 
         }
     }
     let q = (interactions as f64 * 9.0 * d).min(d * d);
-    let terms = 30.0;
+    let terms = 6.0 * modes as f64;
     let mut own: BTreeMap<&Vec<i32>, f64> = BTreeMap::new();
     for l in labels {
         *own.entry(l).or_default() += 1.0;
@@ -986,5 +1494,7 @@ fn distance(p: [f64; 3], q: [f64; 3]) -> f64 {
     ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
 }
 
+#[cfg(test)]
+mod motion_tests;
 #[cfg(test)]
 mod tests;
